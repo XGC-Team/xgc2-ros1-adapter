@@ -154,6 +154,49 @@ The sensor topics are `<namespace>/simple_lidar/points` and, when requested,
 `<namespace>/simple_lidar/beams`; the reference remains
 `/xgc/scene/reference_cloud`.
 
+## Opt-in setpoint bridge
+
+A flight Run can include `$(find xgc_ros1_tools_adapter)/launch/setpoint_bridge.launch`.
+Pass an explicit `move_topic` and a YAML `routes` array. For example,
+`[{namespace: /uav1, input: /uav1/planner/pva, output: /uav1/alg/setpoint_raw/local}]`
+enrolls one controller. One node and one ROS timer serve the entire array. Remap each
+producer to its route input and give the bridge exclusive ownership of its output.
+Routes and lifecycle/telemetry topics must be disjoint after ROS name resolution.
+A detected additional output publisher disables the bridge until restart.
+
+An unlatched `std_msgs/Empty` on the admitted Move topic opens a flight epoch.
+Takeoff, Land and Stop on `command_topic` (default `/command`) close it and
+clear every slot. A ROS clock rewind also closes the epoch. Duplicate Move
+messages during an active epoch retain its state. Each slot waits for its first
+valid, post-Move source command before publishing.
+
+Inputs and outputs use `mavros_msgs/PositionTarget` with frame ID `world`,
+coordinate frame `FRAME_LOCAL_NED` under MAVROS conventions, finite position,
+velocity, acceleration, yaw and yaw rate. Only yaw and yaw-rate ignore bits
+are supported. A fresh command retains its effective `header.stamp`.
+The bridge rejects zero, expired, pre-epoch, duplicate and decreasing source
+stamps. `max_lead_s` (default 0) admits future-effective segments within the
+specified interval for a controller that supports scheduled PVA. Such segments
+are forwarded immediately with their original effective time.
+
+After `stale_hold_s` (default 0.2 ROS seconds) past the last source stamp,
+the next fleet timer tick emits a hold at the last accepted position with
+zero velocity, acceleration and yaw rate. The bridge refreshes this command
+at `hold_rate_hz` (default 20) while needed. A resumed input must also have
+a source stamp at or after hold entry. No wall-clock hold is generated while
+simulation time is paused.
+
+Record `event_topic` (default `/xgc/setpoint_bridge/events`) for `stale_hold`,
+`resume`, and `writer_conflict`, and `dispatch_topic` (default
+`/xgc/setpoint_bridge/dispatch`) for each `forward` or `hold`. Both carry
+`std_msgs/String` JSON with schema `xgc2.setpoint-bridge.v1`, `kind`,
+namespace, input/output topics, and integer `{sec,nsec}` clock values.
+`sourceStamp` and `sourceSeq` identify the planner command. `receiptStamp`
+records its arrival. `bridgeStamp` records the dispatch or transition, and
+`effectiveStamp` records the output header. Hold refreshes retain their planner source timestamp.
+`moveStamp` identifies the flight epoch and `holdStartStamp` links entry,
+hold refreshes and resume. The node serializes telemetry only while subscribed.
+
 ## Checks
 
 `test/test_process_definitions.py` checks every definition against the flags its executable

@@ -337,12 +337,14 @@ def document_scenarios():
             s.call('document.validate', value, lambda value=value: document_module.document(value))
         values.append(s.finish())
     with Scenario('document', 'limits', [store_case('scene_limits_still_apply_to_incremental_edits')]) as s:
-        s.value['brief_boundaries'] = ['129 parts per obstacle']
+        s.value['brief_boundaries'] = ['129 parts per moving obstacle']
         wide = box('wide')
         wide['parts'] = [{'id': 'p{}'.format(i), 'geometry': {'type': 'sphere', 'radius': 0.1}} for i in range(128)]
         oversized = copy.deepcopy(wide)
+        oversized['motion'] = {'type': 'constant_twist', 'linear': [1, 0, 0]}
         oversized['parts'].append({'id': 'p128', 'geometry': {'type': 'sphere', 'radius': 0.1}})
-        full = scene(*[dict(wide, id='w{}'.format(i)) for i in range(32)], box('one-more-part'))
+        full = scene(*[dict(wide, id='w{}'.format(i)) for i in range(32)],
+                     dict(box('one-more-part'), motion=oversized['motion']))
         for value in (scene(*[box('o{}'.format(i)) for i in range(513)]), scene(oversized), full,
                       scene(box('a'), box('a'))):
             s.call('document.validate', value, lambda value=value: document_module.document(value))
@@ -499,7 +501,8 @@ def store_scenarios():
             ('obstacle-limit', scene(*[box('o{}'.format(i)) for i in range(512)]), box('one-too-many')),
             ('part-limit', scene(*[{'id': 'w{}'.format(i), 'pose': {'position': [1, 2, 3]},
                                    'parts': [{'id': 'p{}'.format(p), 'geometry': {'type': 'sphere', 'radius': 0.1}}
-                                             for p in range(128)]} for i in range(32)]), box('one-more-part')),
+                                             for p in range(128)]} for i in range(32)]),
+             dict(box('one-more-part'), motion={'type': 'constant_twist', 'linear': [1, 0, 0]})),
             ('duplicate-obstacle', scene(box('a'), box('b')), box('a'))):
         with Scenario('store', name, [store_case('scene_limits_still_apply_to_incremental_edits')]) as s:
             s.create_store(initial)

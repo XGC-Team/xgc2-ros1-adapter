@@ -1,0 +1,20 @@
+<launch>
+  <arg name="routes"/>
+  <arg name="move_topic"/>
+  <arg name="command_topic" default="/command"/>
+  <arg name="event_topic" default="/xgc/setpoint_bridge/events"/>
+  <arg name="dispatch_topic" default="/xgc/setpoint_bridge/dispatch"/>
+  <arg name="stale_hold_s" default="0.2"/>
+  <arg name="max_lead_s" default="0"/>
+  <arg name="hold_rate_hz" default="20"/>
+  <node pkg="xgc_ros1_tools_adapter" type="setpoint_bridge_node" name="setpoint_bridge" required="true" output="screen">
+    <rosparam param="routes" subst_value="true">$(arg routes)</rosparam>
+    <param name="move_topic" value="$(arg move_topic)"/>
+    <param name="command_topic" value="$(arg command_topic)"/>
+    <param name="event_topic" value="$(arg event_topic)"/>
+    <param name="dispatch_topic" value="$(arg dispatch_topic)"/>
+    <param name="stale_hold_s" value="$(arg stale_hold_s)" type="double"/>
+    <param name="max_lead_s" value="$(arg max_lead_s)" type="double"/>
+    <param name="hold_rate_hz" value="$(arg hold_rate_hz)" type="double"/>
+  </node>
+</launch>

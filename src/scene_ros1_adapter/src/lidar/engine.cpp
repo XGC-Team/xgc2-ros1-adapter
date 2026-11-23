@@ -112,6 +112,9 @@ Engine::Engine(FleetManifest manifest, Sink &sink, EngineOptions options)
 }
 
 bool Engine::setPointCloud(const std::vector<std::uint8_t>& xyz, std::uint64_t revision) {
+  if (std::any_of(manifest_.robots.begin(), manifest_.robots.end(),
+                  [](const SensorSpec& sensor) { return sensor.publish_beams; }))
+    throw std::invalid_argument("a point map has no ray intersection geometry for complete beams");
   point_map_ = std::make_shared<PointMap>(xyz);
   // Saved-cloud targets opt in independently of their own lidar and backend.
   // Legacy sensor-wide body options do not override this per-target contract.
@@ -242,7 +245,7 @@ void Engine::prepareSensors(std::size_t count) {
             : lidars_[sensor]->beamCount();
     points_[sensor].reserve(12 * bound);
     if (manifest_.robots[sensor].publish_beams)
-      beams_[sensor].reserve(32 * lidars_[sensor]->beamCount());
+      beams_[sensor].reserve(36 * lidars_[sensor]->beamCount());
     prepared_generation_[sensor] = preparation_generation_;
     --pending_sensors_;
   }
@@ -390,7 +393,7 @@ void Engine::scan(std::size_t sensor) {
     sink_.onPoints(sensor, {points.data(), count, stamps_[sensor], 12,
                             scenes_.revision()});
     auto &beams = beams_[sensor];
-    beams.resize(32 * beam_count);
+    beams.resize(36 * beam_count);
     auto *beam_bytes = beams.data();
     const float ox = static_cast<float>(origin.x());
     const float oy = static_cast<float>(origin.y());
@@ -405,9 +408,10 @@ void Engine::scan(std::size_t sensor) {
                                static_cast<float>(d.z()),
                                static_cast<float>(ranges[i]),
                                static_cast<float>(hits[i])};
-      std::memcpy(beam_bytes + 32 * i, record, sizeof record);
+      std::memcpy(beam_bytes + 36 * i, record, sizeof record);
+      std::memcpy(beam_bytes + 36 * i + 32, &scan.vehicle_id[i], sizeof(std::int32_t));
     }
-    sink_.onBeams(sensor, {beams.data(), beam_count, stamps_[sensor], 32,
+    sink_.onBeams(sensor, {beams.data(), beam_count, stamps_[sensor], 36,
                            scenes_.revision()});
     return;
   }

@@ -185,8 +185,15 @@ Json motion(const Json& value) {
   throw SceneError("Unsupported motion " + detail::pythonRepr(kind));
 }
 
-Json normalizeParts(const Json& parts) {
-  if (!parts.is_array() || parts.empty() || parts.size() > 128) throw SceneError("Obstacle requires 1 to 128 parts");
+// Static parts share one spatial index. A moving scene may rebuild that index on pose updates.
+constexpr std::size_t kStaticPartLimit = 65536;
+constexpr std::size_t kDynamicScenePartLimit = 4096;
+constexpr std::size_t kMovingObstaclePartLimit = 128;
+
+Json normalizeParts(const Json& parts, bool moving = false) {
+  const auto limit = moving ? kMovingObstaclePartLimit : kStaticPartLimit;
+  if (!parts.is_array() || parts.empty() || parts.size() > limit)
+    throw SceneError("Obstacle requires 1 to " + std::to_string(limit) + " parts");
   Json normalized = Json::array();
   std::set<std::string> ids;
   for (const auto& part : parts) {
@@ -254,7 +261,7 @@ Json obstacle(const Json& value) {
   if (has_model) {
     result["model"] = identifier(value.at("model"), "Model ID");
   } else {
-    result["parts"] = normalizeParts(value.at("parts"));
+    result["parts"] = normalizeParts(value.at("parts"), movement.at("type") != "hold");
   }
   result["motion"] = movement;
   return result;
@@ -293,16 +300,30 @@ Json ground(const Json& value) {
   throw SceneError("Ground mode must be default_plane, model, or none");
 }
 
-const Json& checkObstacleSet(const Json& obstacles) {
+const Json& checkObstacleSet(const Json& obstacles, const Json& models) {
   if (obstacles.size() > 512) throw SceneError("Scene supports at most 512 obstacles");
   std::set<std::string> ids;
   std::size_t parts = 0;
+  bool dynamic = false;
   for (const auto& item : obstacles) {
     ids.insert(item.at("id").get<std::string>());
-    if (item.contains("parts")) parts += item.at("parts").size();
+    const Json* definition = &item;
+    if (item.contains("model")) {
+      const auto model = models.find(item.at("model").get_ref<const std::string&>());
+      if (model == models.end()) throw SceneError("Obstacle model is not defined");
+      definition = &*model;
+    }
+    const bool moving = item.at("motion").at("type") != "hold";
+    dynamic = dynamic || moving;
+    if (definition->contains("parts")) {
+      const auto count = definition->at("parts").size();
+      if (moving && count > kMovingObstaclePartLimit) throw SceneError("Obstacle requires 1 to 128 parts");
+      parts += count;
+    }
   }
   if (ids.size() != obstacles.size()) throw SceneError("Duplicate obstacle ID");
-  if (parts > 4096) throw SceneError("Scene supports at most 4096 convex parts");
+  const auto limit = dynamic ? kDynamicScenePartLimit : kStaticPartLimit;
+  if (parts > limit) throw SceneError("Scene supports at most " + std::to_string(limit) + " convex parts");
   return obstacles;
 }
 
@@ -319,18 +340,14 @@ Json document(const Json& value) {
   if (!items.is_array() || items.size() > 512) throw SceneError("Scene supports at most 512 obstacles");
   Json obstacles = Json::array();
   for (const auto& item : items) obstacles.push_back(obstacle(item));
-  checkObstacleSet(obstacles);
   Json defined = value.contains("models") ? models(value.at("models")) : Json::object();
-  for (const auto& item : obstacles) {
-    if (!item.contains("model")) continue;
-    if (!defined.contains(item.at("model").get<std::string>()))
-      throw SceneError("Obstacle model is not defined");
-  }
+  checkObstacleSet(obstacles, defined);
   Json result{{"schema", kSchema}, {"id", value.at("id")}, {"frame", frame}, {"obstacles", obstacles}};
   if (value.contains("models")) result["models"] = std::move(defined);
   if (value.contains("ground")) {
     auto owned = ground(value.at("ground"));
-    if (owned.at("mode") == "model" && !result.value("models", Json::object()).contains(owned.at("model").get<std::string>()))
+    if (owned.at("mode") == "model" &&
+        (!result.contains("models") || !result.at("models").contains(owned.at("model").get<std::string>())))
       throw SceneError("Ground model is not defined");
     result["ground"] = std::move(owned);
   }

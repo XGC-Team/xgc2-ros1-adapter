@@ -441,7 +441,8 @@ void SceneStore::execute(const Json& request) {
       if (found == obstacles.end()) throw SceneError("Obstacle no longer exists");
       *found = std::move(replacement);
     }
-    checkObstacleSet(obstacles);
+    if (candidate.contains("models")) checkObstacleSet(obstacles, candidate.at("models"));
+    else checkObstacleSet(obstacles);
   } else if (operation == "delete") {
     const auto id = identifier(request.value("id", Json(nullptr)), "Obstacle ID");
     Json remaining = Json::array();

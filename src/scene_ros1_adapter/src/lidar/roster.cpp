@@ -211,6 +211,9 @@ Json buildFleetJson(const SessionInput &input, bool point_cloud) {
       }
       if (sensor["mode"] == "penetrating" && publish_beams)
         throw SceneError("penetrating sampled clouds have no beams");
+      // Native XSim raycasts the compiled geometry and owns both outputs of a
+      // complete-beam sensor. Saved XYZ and the latched reference stay here.
+      if (xsim_cloud && publish_beams) continue;
       if (xsim_cloud) sensor["bodyId"] = body_id;
       fleet["robots"].push_back(std::move(sensor));
     } catch (const Json::exception &error) {

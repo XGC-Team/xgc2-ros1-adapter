@@ -191,12 +191,16 @@ test ! -e /usr/share/xgc2/adapter-definitions
 
 echo "Installed robot package checks passed"
 
-for name in node service_helper probe clock_wait rosbag_recorder rosbag_sim_record; do
+for name in node service_helper probe clock_wait rosbag_recorder rosbag_sim_record flight_evidence; do
   path="${PREFIX}/lib/${TOOLS_ROS_PACKAGE}/${TOOLS_ROS_PACKAGE}_${name}"
   test -x "${path}"
   dpkg-query -S "${path}" | grep -Fq "${TOOLS_PACKAGE}:"
 done
 tools_libraries="$(ldd "${PREFIX}/lib/${TOOLS_ROS_PACKAGE}/${TOOLS_ROS_PACKAGE}_node")"
+for path in "${PREFIX}/lib/${TOOLS_ROS_PACKAGE}/setpoint_bridge_node" "${PREFIX}/share/${TOOLS_ROS_PACKAGE}/launch/setpoint_bridge.launch"; do
+  dpkg-query -S "${path}" | grep -Fq "${TOOLS_PACKAGE}:"
+done
+test -x "${PREFIX}/lib/${TOOLS_ROS_PACKAGE}/setpoint_bridge_node"
 if grep -q 'not found' <<<"${tools_libraries}"; then
   echo "the Tools process has unresolved libraries" >&2
   exit 1

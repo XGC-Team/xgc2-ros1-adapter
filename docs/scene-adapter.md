@@ -181,7 +181,7 @@ body roster or sensor settings from asset/profile facts.
 |---|---|
 | Resolved sensor and body pose topics | `geometry_msgs/PoseStamped`, frame `world`; Math validates poses and observation age. Invalid truth suppresses scans. |
 | `<namespace>/simple_lidar/points` | `sensor_msgs/PointCloud2`, float32 `x y z`, point_step 12. |
-| `<namespace>/simple_lidar/beams` | Advertised only when requested for raycast/depth sensors: float32 `x y z dx dy dz range hit`, point_step 32. |
+| `<namespace>/simple_lidar/beams` | Complete raycast/depth scan. Eight float32 fields `x y z dx dy dz range hit` followed by int32 `vehicle_id`, point_step 36. Static hits and misses carry ID −1. |
 | `/xgc/scene/reference_cloud` | Full scene exterior XYZ reference; queue 1, latched. Engine Publish/Clear actions replace the latch. |
 
 Sensor clouds have frame `world`, height 1, width equal to the record count,
@@ -192,6 +192,14 @@ subscriber callbacks. One ROS timer on lane 0 drives the fleet at the smallest
 sensor period, capped at 1 kHz; a reference-only fleet uses 1 Hz. ROS simulated
 time drives that timer. The fleet engine owns schedules, its worker pool and
 scan buffers.
+
+For an XSim session with a saved XYZ asset, Scene publishes the original
+reference cloud. Point-only sensors retain their PointMap observations. A
+robot requesting `publishBeams` gets its beams and the matching hit endpoints
+from XSim's compiled world geometry. Both topics share the scan timestamp.
+XYZ samples alone cannot supply complete rays. A saved-cloud beam session
+needs authored raycast geometry. An explicitly declared geometry source may
+also describe an empty world, in which case static rays miss.
 
 Scene truth is tapped inside `SceneNode` at the native application boundary:
 pending apply and `gazeboFailure` invalidate immediately; a matching native report
@@ -279,3 +287,14 @@ selects locking and is removed before physics validation; `false` does not make
 native/mixed geometry editable. Random geometry is keyed by the actual `sessionId`
 so concurrent World and Scene processes resolve the same generated document.
 `openingRunId` remains the native World materialization transaction identity.
+
+## Static compound geometry
+
+An authored scene supports up to 512 obstacle instances. With only `hold` motion
+(the default), inline parts and placements of named analytic models share a
+budget of 65,536 obstacle parts. Each placement counts the model's full part
+count. XSim keeps the original poses and geometry and shares its raycast BVH
+across sensors. If any obstacle moves, the scene budget is 4,096 parts and each
+moving obstacle is limited to 128. Changing a motion through an incremental
+edit checks the same budget as loading the document. The scene byte limit and
+Gazebo's native geometry limits also apply on their respective paths.

@@ -17,16 +17,16 @@ sensor_msgs::PointCloud2 cloudLayout(bool beams) {
   message.height = 1;
   message.is_bigendian = false;
   message.is_dense = true;
-  const char* names[] = {"x", "y", "z", "dx", "dy", "dz", "range", "hit"};
-  message.fields.resize(beams ? 8 : 3);
+  const char* names[] = {"x", "y", "z", "dx", "dy", "dz", "range", "hit", "vehicle_id"};
+  message.fields.resize(beams ? 9 : 3);
   for (std::size_t i = 0; i < message.fields.size(); ++i) {
     auto& field = message.fields[i];
     field.name = names[i];
     field.offset = 4 * i;
-    field.datatype = sensor_msgs::PointField::FLOAT32;
+    field.datatype = i == 8 ? sensor_msgs::PointField::INT32 : sensor_msgs::PointField::FLOAT32;
     field.count = 1;
   }
-  message.point_step = beams ? 32 : 12;
+  message.point_step = beams ? 36 : 12;
   return message;
 }
 

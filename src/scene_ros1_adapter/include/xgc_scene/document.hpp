@@ -22,7 +22,7 @@ Json motion(const Json& value);
 Json obstacle(const Json& value);
 Json models(const Json& value);
 Json ground(const Json& value);
-const Json& checkObstacleSet(const Json& obstacles);
+const Json& checkObstacleSet(const Json& obstacles, const Json& models = Json::object());
 Json document(const Json& value);
 // Cold compiled.v1 projection. resource_reads counts SDF/mesh file opens inside this call.
 // The cache lives only for this call; callers keep the returned value for an epoch revision.

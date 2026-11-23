@@ -154,8 +154,9 @@ TEST(LidarTransport, OwnedMasterTwoWorkersDemandBodiesWireLatchAndControl) {
   float hit_x;
   std::memcpy(&hit_x, points[0]->data.data(), sizeof hit_x);
   EXPECT_FLOAT_EQ(hit_x, 2.6f);
-  EXPECT_EQ(beams[0]->point_step, 32u);
-  EXPECT_EQ(beams[0]->fields.back().name, "hit");
+  EXPECT_EQ(beams[0]->point_step, 36u);
+  EXPECT_EQ(beams[0]->fields.back().name, "vehicle_id");
+  EXPECT_EQ(beams[0]->fields.back().datatype, sensor_msgs::PointField::INT32);
   EXPECT_EQ(beams[0]->header.stamp, points[0]->header.stamp);
   const auto first = points[0];
   const auto first_stamp = first->header.stamp;

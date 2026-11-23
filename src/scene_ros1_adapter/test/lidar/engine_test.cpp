@@ -95,7 +95,7 @@ std::vector<std::uint8_t> savedPoints(std::initializer_list<float> values) {
   return bytes;
 }
 std::vector<std::uint8_t> packedBeams(const BeamScan &scan) {
-  std::vector<std::uint8_t> bytes(32 * scan.size());
+  std::vector<std::uint8_t> bytes(36 * scan.size());
   for (std::size_t i = 0; i < scan.size(); ++i) {
     const auto &d = scan.direction[i];
     const float record[8] = {static_cast<float>(scan.origin.x()),
@@ -106,7 +106,8 @@ std::vector<std::uint8_t> packedBeams(const BeamScan &scan) {
                              static_cast<float>(d.z()),
                              static_cast<float>(scan.range[i]),
                              static_cast<float>(scan.hit[i])};
-    std::memcpy(bytes.data() + 32 * i, record, sizeof record);
+    std::memcpy(bytes.data() + 36 * i, record, sizeof record);
+    std::memcpy(bytes.data() + 36 * i + 32, &scan.vehicle_id[i], sizeof(std::int32_t));
   }
   return bytes;
 }
@@ -129,6 +130,13 @@ TEST(Engine, SavedCloudDefaultOffDoesNotRequireAnyBodyPose) {
   engine.setBodyPose(0, pose(2), second + second / 10);
   ASSERT_EQ(1u, engine.tick(second + second / 10));
   EXPECT_EQ(static_points, sink.points[0].back().bytes);
+}
+
+TEST(Engine, AnXYZPointMapCannotSupplyCompleteBeams) {
+  Capture sink(1);
+  Engine engine(fleet(1, "raycast", true), sink);
+  EXPECT_THROW(engine.setPointCloud(savedPoints({1, 2, 3}), 1), std::invalid_argument);
+  EXPECT_FALSE(engine.sceneReady());
 }
 
 TEST(Engine, SavedCloudSeesOptedTargetWithItsLidarDisabled) {
@@ -272,7 +280,7 @@ TEST(Engine, SharedScenesPatternsAndSerialScanIntoByteEquality) {
               beam_serial[i]->scanBeamsInto(p.position, q, others, &beams);
               EXPECT_EQ(packedBeams(beams), sink.beams[i].back().bytes);
               EXPECT_EQ(now - 1234567, sink.beams[i].back().stamp);
-              EXPECT_EQ(32u, sink.beams[i].back().step);
+              EXPECT_EQ(36u, sink.beams[i].back().step);
             } else
               EXPECT_TRUE(sink.beams[i].empty());
           }

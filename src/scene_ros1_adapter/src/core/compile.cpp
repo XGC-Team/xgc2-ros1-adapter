@@ -323,8 +323,11 @@ Json partsFromAnalytic(Compiler& compiler, const Json& parts) {
 
 Json compile(const Json& value, const std::string& resource_root, std::size_t* resource_reads) {
   const Json source = document(value);
+  const auto model_it = source.find("models");
+  const Json empty_models = Json::object();
+  const Json& defined = model_it == source.end() ? empty_models : *model_it;
   const bool uses_resource = [&] {
-    for (const auto& model : source.value("models", Json::object()))
+    for (const auto& model : defined)
       if (model.contains("resource")) return true;
     return false;
   }();
@@ -333,7 +336,6 @@ Json compile(const Json& value, const std::string& resource_root, std::size_t* r
     throw SceneError("Compiled resources require an absolute asset directory");
   Compiler compiler;
   Json compiled_models = Json::object();
-  const Json defined = source.value("models", Json::object());
   for (auto it = defined.begin(); it != defined.end(); ++it) {
     if (it.value().contains("resource")) compiled_models[it.key()] = bakeResource(compiler, root, it.value().at("resource"));
     else compiled_models[it.key()] = Json{{"parts", partsFromAnalytic(compiler, it.value().at("parts"))}};

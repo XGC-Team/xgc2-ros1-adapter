@@ -19,7 +19,7 @@
 namespace xgc_scene::lidar {
 
 // Borrowed only during the sink callback. Host-order float32 records in world
-// coordinates: points x/y/z (12 bytes), beams x/y/z/dx/dy/dz/range/hit (32).
+// coordinates: XYZ points (12 bytes), beams of eight floats and an int32 vehicle ID (36 bytes).
 struct CloudView {
   const std::uint8_t *data = nullptr;
   std::size_t count = 0;

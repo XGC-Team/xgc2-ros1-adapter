@@ -228,7 +228,7 @@ public:
             std::memcpy(cloud.data() + 12 * hit++, xyz, sizeof xyz);
           }
         sink_.onPoints(i, {cloud.data(), count, stamps_[i], 12, revision_});
-        std::vector<std::uint8_t> bytes(32 * beams.size());
+        std::vector<std::uint8_t> bytes(36 * beams.size());
         for (std::size_t b = 0; b < beams.size(); ++b) {
           const auto &d = beams.direction[b];
           const float record[8] = {static_cast<float>(beams.origin.x()),
@@ -239,10 +239,11 @@ public:
                                    static_cast<float>(d.z()),
                                    static_cast<float>(beams.range[b]),
                                    static_cast<float>(beams.hit[b])};
-          std::memcpy(bytes.data() + 32 * b, record, sizeof record);
+          std::memcpy(bytes.data() + 36 * b, record, sizeof record);
+          std::memcpy(bytes.data() + 36 * b + 32, &beams.vehicle_id[b], sizeof(std::int32_t));
         }
         sink_.onBeams(i,
-                      {bytes.data(), beams.size(), stamps_[i], 32, revision_});
+                      {bytes.data(), beams.size(), stamps_[i], 36, revision_});
       }
     });
     return active.size();

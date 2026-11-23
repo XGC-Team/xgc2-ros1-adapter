@@ -20,11 +20,13 @@
   <exec_depend>python3</exec_depend>
   <exec_depend version_gte="0.2.1">python3-xgc2-xrpc</exec_depend>
   <exec_depend>rospy</exec_depend>
+  <depend>mavros_msgs</depend>
+  <exec_depend>nav_msgs</exec_depend>
   <exec_depend>libjsoncpp1</exec_depend>
   <exec_depend>libxgc2-xrpc2</exec_depend>
 
   <test_depend>geometry_msgs</test_depend>
   <test_depend>rostest</test_depend>
-  <test_depend>std_msgs</test_depend>
+  <depend>std_msgs</depend>
   <test_depend>std_srvs</test_depend>
 </package>

@@ -80,5 +80,23 @@ TEST(LidarProfileParameters, XSimSavedCloudPreservesRobotScanAndReference) {
   EXPECT_TRUE(absent.manifest.robots.empty());
   EXPECT_FALSE(absent.manifest.reference);
 }
+
+TEST(LidarProfileParameters, XSimOwnsCompleteBeamsAlongsideSavedReferenceAndPointOnlySensor) {
+  auto document = sessionDocument();
+  document["scene"] = {{"simulator", "xsim"}};
+  auto rays = document["robots"][0];
+  rays["namespace"] = "/rays";
+  auto& selection = rays["binding"]["simulationSensors"]["simpleLidar"];
+  selection["publishBeams"] = true;
+  selection["bodyReturns"] = true;
+  document["robots"].push_back(rays);
+  const auto input = lidar::parseSessionInput(document.dump());
+  const auto result = Parameters::parse(values(), "xsim", input, true);
+  ASSERT_TRUE(result.manifest.reference);
+  ASSERT_EQ(result.manifest.robots.size(), 1u);
+  EXPECT_EQ(result.manifest.robots.front().name_space, "/robot");
+  ASSERT_EQ(result.manifest.bodies.size(), 1u);
+  EXPECT_EQ(result.manifest.bodies.front().name_space, "/rays");
+}
 } // namespace
 } // namespace xgc_scene::lidar_ros

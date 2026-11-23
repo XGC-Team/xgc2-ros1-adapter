@@ -229,7 +229,7 @@ def fleet_process(args, root, node_log, namespace, source):
         with changed:
             for name, cloud in observed.items():
                 assert cloud.header.frame_id == 'world' and cloud.height == 1 and cloud.is_dense, name
-                assert cloud.point_step == (32 if name.endswith('/beams') else 12), name
+                assert cloud.point_step == (36 if name.endswith('/beams') else 12), name
                 assert cloud.header.stamp.to_nsec() > 0, name
         receipt = http_call(path, 'POST', '/v1/configure', 'disable', instance,
                             {'expected_revision': 2, 'configuration': {'enabled': False}, 'operation_timeout_ms': 5000})

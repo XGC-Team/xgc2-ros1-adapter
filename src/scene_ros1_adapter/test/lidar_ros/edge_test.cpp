@@ -217,15 +217,15 @@ TEST(LidarDemand, PointsAndBeamsConnectDisconnectWithoutPolling) {
 TEST(LidarCloud, WireLayoutExactPoseStampAndReusedStorage) {
   for (const bool beams : {false, true}) {
     auto message = cloudLayout(beams);
-    const unsigned step = beams ? 32 : 12;
+    const unsigned step = beams ? 36 : 12;
     const std::vector<std::uint8_t> bytes(3 * step, 0x42);
     fillCloud(message, {bytes.data(), 3, second + 12345, step, 1});
-    const char* fields[] = {"x", "y", "z", "dx", "dy", "dz", "range", "hit"};
+    const char* fields[] = {"x", "y", "z", "dx", "dy", "dz", "range", "hit", "vehicle_id"};
     ASSERT_EQ(message.fields.size(), step / 4);
     for (std::size_t i = 0; i < message.fields.size(); ++i) {
       EXPECT_EQ(message.fields[i].name, fields[i]);
       EXPECT_EQ(message.fields[i].offset, 4 * i);
-      EXPECT_EQ(message.fields[i].datatype, sensor_msgs::PointField::FLOAT32);
+      EXPECT_EQ(message.fields[i].datatype, i == 8 ? sensor_msgs::PointField::INT32 : sensor_msgs::PointField::FLOAT32);
       EXPECT_EQ(message.fields[i].count, 1u);
     }
     EXPECT_EQ(message.header.frame_id, "world");
@@ -653,7 +653,7 @@ TEST(LidarEdgeWorkers, TwoSensorConcurrentMessagesAndObservationContract) {
     for (std::size_t i = 0; i < 2; ++i) {
       EXPECT_EQ(sink.points[i].header.stamp.toNSec(), now - 12345);
       EXPECT_EQ(sink.points[i].width, 1u);
-      EXPECT_EQ(sink.beams[i].point_step, 32u);
+      EXPECT_EQ(sink.beams[i].point_step, 36u);
       float x;
       std::memcpy(&x, sink.points[i].data.data(), sizeof x);
       EXPECT_FLOAT_EQ(x, 3.5);

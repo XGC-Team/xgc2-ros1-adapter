@@ -69,6 +69,28 @@ TEST(Document, ParametricRingKeepsNamedDimensionsAndRejectsHoleCollapse) {
   }
 }
 
+TEST(Document, StaticCompoundBudgetCountsEveryPlacedAnalyticModel) {
+  auto part = box().at("parts").at(0);
+  Json parts = Json::array();
+  for (int i = 0; i < 1024; ++i) {
+    part["id"] = "p" + std::to_string(i);
+    parts.push_back(part);
+  }
+  Json source{{"schema", kSchema}, {"id", "compound"}, {"frame", "world"},
+              {"models", {{"wall", {{"parts", parts}}}}}, {"obstacles", Json::array()}};
+  for (int i = 0; i < 64; ++i)
+    source["obstacles"].push_back(Json{{"id", "o" + std::to_string(i)}, {"model", "wall"}});
+  auto compiled = compile(source);
+  EXPECT_EQ(compiled.at("models").at("wall").at("parts").size(), 1024u);
+  EXPECT_EQ(compiled.at("obstacles").size(), 64u);
+  EXPECT_EQ(compiled.at("geometries").size(), 1u);
+  source["obstacles"].push_back(box());
+  rejects([&] { document(source); }, "Scene supports at most 65536 convex parts");
+  source["obstacles"].erase(64);
+  source["obstacles"][0]["motion"] = Json{{"type", "constant_twist"}, {"linear", {1, 0, 0}}};
+  rejects([&] { document(source); }, "Obstacle requires 1 to 128 parts");
+}
+
 TEST(Document, PosePartAndNameNormalization) {
   EXPECT_EQ(pose(Json::object()), parseJson(R"({"position":[0.0,0.0,0.0],"orientation":[0.0,0.0,0.0,1.0]})"));
   EXPECT_EQ(pose(Json{{"orientation", Json::array({0, 0, 0, -2})}}).at("orientation")[3], -1.0);
