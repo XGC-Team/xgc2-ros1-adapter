@@ -32,7 +32,7 @@ HttpResponse response(const Json& value, int status = 200) {
     else if (quoted && c == '\\') escaped = true;
     else if (c == '"') quoted = !quoted;
   }
-  if (compact.size() > kMaxDocumentBytes + 65536)
+  if (compact.size() > kMaxSceneArtifactBytes + 65536)
     return xgc2::xrpc::http_error(503, "resource_exhausted", "JSON response limit exceeded");
   return {status, {{"Content-Type", "application/json"}}, std::move(compact)};
 }
@@ -299,7 +299,7 @@ xgc2::xrpc::HttpLimits SceneService::limits() {
   xgc2::xrpc::HttpLimits limits;
   limits.inflight = 4;
   limits.request_bytes = kMaxDocumentBytes;
-  limits.response_bytes = kMaxDocumentBytes + 65536;
+  limits.response_bytes = kMaxSceneArtifactBytes + 65536;
   limits.request_timeout = std::chrono::seconds(60);
   return limits;
 }

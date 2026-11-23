@@ -99,17 +99,6 @@ int remainingMilliseconds(const Clock::time_point& deadline) {
   return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count() + 1);
 }
 
-std::string readSource(const fs::path& path) {
-  std::ifstream stream(path, std::ios::binary);
-  if (!stream) throw std::system_error(errno, std::generic_category(), path.string());
-  std::string raw(kMaxDocumentBytes + 1, '\0');
-  stream.read(raw.data(), raw.size());
-  if (stream.bad()) throw std::system_error(errno, std::generic_category(), path.string());
-  raw.resize(static_cast<std::size_t>(stream.gcount()));
-  if (raw.size() > kMaxDocumentBytes) throw SceneError("Scene source exceeds the supported size");
-  return raw;
-}
-
 bool truth(const Json& value) {
   if (value.is_null()) return false;
   if (value.is_boolean()) return value.get<bool>();
@@ -521,7 +510,7 @@ std::string run_generator(const std::vector<std::string>& argv, std::size_t outp
 
 std::pair<std::pair<Json, std::string>, std::string> resolve(
     const fs::path& source, const fs::path& working_file, const Json& overrides, std::size_t max_bytes) {
-  const auto raw = readSource(source);
+  const auto raw = readSceneFile(source, "Scene source exceeds the supported size");
   const auto value = parseYaml(raw);
   if (!value.is_object() || value.value("schema", Json(nullptr)) != "xgc2.scene-source.v1")
     return {{document(value), digest(raw)}, source.string()};

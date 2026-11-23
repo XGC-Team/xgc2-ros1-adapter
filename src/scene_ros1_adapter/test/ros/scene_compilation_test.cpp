@@ -145,7 +145,9 @@ TEST_F(SceneCompilation, StartupConsumesPreparedDefinitionWithoutReopeningResour
   config.resource_root = selected.at("assetDirectory").get<std::string>();
   config.compiled_scene_file = selected.at("compiledSceneFile").get<std::string>();
   config.frozen = selected.at("frozen").get<bool>();
-  const auto prepared = parseJson(read(config.compiled_scene_file, kMaxDocumentBytes));
+  const auto prepared = parseJson(read(config.compiled_scene_file, kMaxSceneArtifactBytes));
+  // A valid compiled file can outgrow its authored document when defaults and geometry expand.
+  std::ofstream(config.compiled_scene_file, std::ios::app) << std::string(kMaxDocumentBytes, ' ');
   fs::remove(asset / "first.sdf");
   // This invokes real startup resolution, Store initialization and projection.
   // A second SDF parse would fail because its only resource is already gone.

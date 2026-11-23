@@ -11,6 +11,7 @@ namespace xgc_scene {
 Json parseYaml(const std::string& bytes);
 std::string dumpYaml(const Json& value);
 std::string digest(const std::string& bytes);
+std::string readSceneFile(const std::filesystem::path& path, const char* size_error);
 std::pair<Json, std::string> load(const std::filesystem::path& path);
 std::string fileDigest(const std::filesystem::path& path);
 

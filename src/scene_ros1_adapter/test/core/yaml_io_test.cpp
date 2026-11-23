@@ -76,7 +76,7 @@ TEST(YamlIo, FileDigestsAndSizeGuard) {
   EXPECT_EQ(loaded.second, digest(bytes));
   EXPECT_EQ(fileDigest(name), loaded.second);
   EXPECT_EQ(digest("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-  { std::ofstream stream(name, std::ios::binary); stream << std::string(kMaxDocumentBytes + 1, ' '); }
+  std::filesystem::resize_file(name, kMaxSceneArtifactBytes + 1);
   for (bool validate : {false, true}) {
     try { if (validate) load(name); else fileDigest(name); FAIL(); }
     catch (const SceneError& exception) { EXPECT_STREQ(exception.what(), "Scene file exceeds the supported size"); }

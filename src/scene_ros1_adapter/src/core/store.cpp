@@ -512,6 +512,7 @@ void SceneStore::save() {
   const auto expected = found == file_digests_.end() ? std::optional<std::string>{} : found->second;
   if (current != expected) throw SceneError(kExternalEdit);
   const auto encoded = yaml_.dump(*document_);
+  if (encoded.size() > kMaxSceneArtifactBytes) throw SceneError("Saved scene exceeds its artifact byte limit");
   SaveFile temporary(target);
   if (fs::exists(target)) {
     struct stat info{};

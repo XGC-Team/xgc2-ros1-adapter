@@ -74,7 +74,7 @@ newer):
 and holds until ready or the wait ends, with `N` at most 30000 ms. Other calls bind
 to the discovered instance. Command identity comes only from `X-Request-ID`.
 The service admits four calls in flight, limits bodies to 8 MiB and responses to
-8 MiB plus 65536 bytes, and has a 60 s call timeout.
+64 MiB plus 65536 bytes for the normalized Scene response. The call timeout is 60 s.
 
 Both sockets bind before the ROS master exists. While waiting, both Describe
 responses have `ready: false` and `facts.ros_master: "waiting"`; held discovery
@@ -296,5 +296,4 @@ budget of 65,536 obstacle parts. Each placement counts the model's full part
 count. XSim keeps the original poses and geometry and shares its raycast BVH
 across sensors. If any obstacle moves, the scene budget is 4,096 parts and each
 moving obstacle is limited to 128. Changing a motion through an incremental
-edit checks the same budget as loading the document. The scene byte limit and
-Gazebo's native geometry limits also apply on their respective paths.
+edit checks the same budget as loading the document. New authoring requests and generator stdout allow 8 MiB. Sealed working documents and compiled scene files allow 64 MiB after defaults, geometry and poses expand. Gazebo retains its native geometry limits.

@@ -81,7 +81,7 @@ void SceneNode::initialize(const Json& initial, const std::optional<std::string>
   if (parameters_.resource_root.empty() && !parameters_.scene_file.empty())
     parameters_.resource_root = std::filesystem::absolute(parameters_.scene_file).parent_path();
   if (!parameters_.compiled_scene_file.empty())
-    startup_compiled_ = parseJson(read(parameters_.compiled_scene_file, kMaxDocumentBytes));
+    startup_compiled_ = parseJson(read(parameters_.compiled_scene_file, kMaxSceneArtifactBytes));
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   store_.reset(new SceneStore(initial, pathOption(parameters_.scene_file), pathOption(parameters_.save_directory),
       [this](const Json& document, const std::string& epoch, std::uint64_t revision) { applyScene(document, epoch, revision); },

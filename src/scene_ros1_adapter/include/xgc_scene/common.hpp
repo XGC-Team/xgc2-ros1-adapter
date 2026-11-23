@@ -18,7 +18,9 @@ class SceneError : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-// Largest document, file or request body the core reads (bytes).
+// Authored request and generator input budget.
 constexpr std::size_t kMaxDocumentBytes = 8 * 1024 * 1024;
+// Sealed working documents and compiled projections include explicit default poses and mesh data.
+constexpr std::size_t kMaxSceneArtifactBytes = 64 * 1024 * 1024;
 
 }  // namespace xgc_scene

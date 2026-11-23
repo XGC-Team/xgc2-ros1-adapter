@@ -297,7 +297,7 @@ TEST(SceneService, DeclaresProfilesAndBounds) {
   const auto limits = SceneService::limits();
   EXPECT_EQ(limits.inflight, 4u);
   EXPECT_EQ(limits.request_bytes, kMaxDocumentBytes);
-  EXPECT_EQ(limits.response_bytes, kMaxDocumentBytes + 65536);
+  EXPECT_EQ(limits.response_bytes, kMaxSceneArtifactBytes + 65536);
   EXPECT_EQ(limits.request_timeout, seconds(60));
   auto node = std::make_shared<StoreNode>();
   SceneService xsim("/unused/scene.sock", "fixture", "xsim");

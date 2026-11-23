@@ -897,7 +897,7 @@ Json inputs(const Json& context, const fs::path& resource_root, const fs::path& 
     for (const auto* key : {"gazeboWorld", "media", "cameraInfo", "extrinsic", "pointCloud", "preview", "fieldSite", "recordingWindow"})
       attachment(directory, manifest.value(key, Json()));
     if (fs::is_symlink(working)) throw SceneError("Runtime scene document cannot be a symlink");
-    const auto expanded = resolve(scene, working, authored.value("generation", Json::object()), 8 * 1024 * 1024);
+    const auto expanded = resolve(scene, working, authored.value("generation", Json::object()), kMaxSceneArtifactBytes);
     if (expanded.second != working) atomic(working, dumpYaml(expanded.first.first));
     scene = working;
     const auto output = fs::path(working).parent_path();
@@ -966,7 +966,9 @@ Json inputs(const Json& context, const fs::path& resource_root, const fs::path& 
       if (!pre_existing_working) {
         initial = rebaseSceneDocument(std::move(initial), *origin_delta);
         const auto rebased_scene_path = output / "scene-document.rebased.yaml";
-        atomic(rebased_scene_path, dumpYaml(initial));
+        const auto encoded = dumpYaml(initial);
+        if (encoded.size() > kMaxSceneArtifactBytes) throw SceneError("Rebased scene exceeds its artifact byte limit");
+        atomic(rebased_scene_path, encoded);
         value["sceneFile"] = rebased_scene_path.string();
       }
       const auto sealed_extrinsic = value.at("extrinsicFile").get<std::string>();
@@ -977,7 +979,9 @@ Json inputs(const Json& context, const fs::path& resource_root, const fs::path& 
       }
     }
     const auto path = output / "scene-document.expanded.json";
-    atomic(path, dumpJson(compile(initial, directory.string())));
+    const auto encoded = dumpJson(compile(initial, directory.string()));
+    if (encoded.size() > kMaxSceneArtifactBytes) throw SceneError("Compiled scene exceeds its artifact byte limit");
+    atomic(path, encoded);
     value["compiledSceneFile"] = path.string();
   }
   // Published consumer contract: workflows bind `scene-inputs` facts.pointCloud.* (e.g. a point-cloud convex
@@ -989,7 +993,7 @@ Json inputs(const Json& context, const fs::path& resource_root, const fs::path& 
 Json validate(const fs::path& directory) {
   const auto source = directory / "scene-document.yaml";
   if (fs::is_symlink(source) || !fs::is_regular_file(source)) throw SceneError("scene-document.yaml is required");
-  const auto raw = read(source, kMaxDocumentBytes);
+  const auto raw = read(source, kMaxSceneArtifactBytes);
   const auto value = parseYaml(raw);
   if (value.is_object() && value.value("schema", Json()) == "xgc2.scene-source.v1" && value.value("mode", Json()) == "random") {
     // A random source has no geometry until its generator runs for a Session.

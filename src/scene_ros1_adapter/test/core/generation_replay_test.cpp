@@ -383,7 +383,8 @@ TEST_F(GenerationTest, ArtifactLimitAndRenameFailureLeaveNoTemporaryFiles) {
 
 TEST_F(GenerationTest, OversizeSourceAndFailedSpawn) {
   const auto path = root_ / "source.yaml";
-  write(path, std::string(kMaxDocumentBytes + 1, 'x'));
+  write(path, "");
+  fs::resize_file(path, kMaxSceneArtifactBytes + 1);
   error([&] { resolve(path, root_ / "scene.yaml"); }, "Scene source exceeds the supported size");
   const auto missing = (root_ / "missing-generator").string();
   source(Json::array({missing}));
