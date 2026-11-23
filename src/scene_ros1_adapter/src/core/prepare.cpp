@@ -71,6 +71,12 @@ std::string normalPath(const std::string& path) {
   return result;
 }
 
+std::string compiledSceneBytes(const Json& scene, const fs::path& directory) {
+  auto encoded = dumpJson(compile(scene, directory.string()));
+  if (encoded.size() > kMaxSceneArtifactBytes) throw SceneError("Compiled scene exceeds its artifact byte limit");
+  return encoded;
+}
+
 Json manifestAt(const fs::path& directory) {
   const auto result = parseJson(read(directory / "manifest.json", 65536));
   if (!result.is_object() || !result.value("schemaVersion", Json()).is_number_integer() ||
@@ -979,9 +985,7 @@ Json inputs(const Json& context, const fs::path& resource_root, const fs::path& 
       }
     }
     const auto path = output / "scene-document.expanded.json";
-    const auto encoded = dumpJson(compile(initial, directory.string()));
-    if (encoded.size() > kMaxSceneArtifactBytes) throw SceneError("Compiled scene exceeds its artifact byte limit");
-    atomic(path, encoded);
+    atomic(path, compiledSceneBytes(initial, directory));
     value["compiledSceneFile"] = path.string();
   }
   // Published consumer contract: workflows bind `scene-inputs` facts.pointCloud.* (e.g. a point-cloud convex
@@ -1011,7 +1015,7 @@ Json validate(const fs::path& directory) {
     return Json{{"valid", true}, {"mode", "random"}};
   }
   const auto scene = resolve(source).first.first;
-  (void)compile(scene, directory.string());
+  (void)compiledSceneBytes(scene, directory);
   return Json{{"valid", true}, {"mode", "fixed"}, {"obstacles", scene.at("obstacles").size()}};
 }
 
