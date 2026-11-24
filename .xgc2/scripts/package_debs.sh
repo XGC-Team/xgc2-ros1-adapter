@@ -295,7 +295,7 @@ package_tools() {
     "Typed ROS1 Tools XRPC service and native ROS helpers" \
     "Run-owned ROS1 Tools process: typed topic publishing and service calls over XRPC http.v1."
   build_deb "${tools_root}" "${TOOLS_PACKAGE}"
-  test -x "${tools_root}${library_root}/setpoint_bridge_node"
+  chmod 0755 "${tools_root}${library_root}/setpoint_bridge_node"
   for name in node service_helper probe clock_wait rosbag_recorder rosbag_sim_record flight_evidence; do
     chmod 0755 "${tools_root}${library_root}/${TOOLS_ROS_PACKAGE}_${name}"
   done

@@ -55,6 +55,8 @@ done
                 self.assertIn('ros-noetic-ros-babel-fish', deps)
                 self.assertIn('ros-noetic-rosbag', deps)
                 listing = subprocess.check_output(['dpkg-deb', '-c', str(tools)], text=True)
+                bridge = next(line for line in listing.splitlines() if line.endswith('/setpoint_bridge_node'))
+                self.assertEqual(bridge.split()[0], '-rwxr-xr-x')
                 self.assertIn('xgc_ros1_tools_adapter_rosbag_recorder', listing)
                 self.assertIn('xgc_ros1_tools_adapter_service_helper', listing)
 
