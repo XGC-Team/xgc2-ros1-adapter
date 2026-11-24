@@ -33,9 +33,13 @@ Json authoredLidar(const Json &robot) {
     return std::string{};
   };
   const auto mode = text("mode", {"", "raycast", "penetrating", "depth_frustum"});
-  text("scanFrame", {"body_attached", "world_aligned"});
-  text("preset", {"", "bridge_equivalent", "heading_cone_crop", "heading_halfspace_crop"});
-  text("acceleration", {"", "auto", "cpu", "gpu"});
+  const auto frame = text("scanFrame", {"body_attached", "world_aligned"});
+  const auto preset = text("preset", {"", "bridge_equivalent", "heading_cone_crop", "heading_halfspace_crop"});
+  const auto acceleration = text("acceleration", {"", "auto", "cpu", "gpu"});
+  if (frame == "world_aligned" && (preset == "heading_cone_crop" || preset == "heading_halfspace_crop"))
+    throw SceneError("heading-crop lidar presets require body_attached scanFrame");
+  if (acceleration == "gpu" && lidar.value("publishBeams", false))
+    throw SceneError("GPU lidar does not support publishBeams; select cpu or auto");
   for (const auto &bound : {std::pair<const char *, double>{"rateHz", 100},
                            {"rangeMeters", 200}, {"hFovDeg", 360}, {"vFovDeg", 180}}) {
     const auto value = lidar.find(bound.first);
@@ -170,7 +174,7 @@ Json buildFleetJson(const SessionInput &input, bool point_cloud) {
         throw SceneError("invalid lidar namespace");
       const auto acceleration = lidar.value("acceleration", std::string{});
       Json sensor = {{"namespace", name_space},
-                     {"backend", acceleration.empty() ? default_backend : acceleration},
+                     {"backend", resolveBeamBackend(acceleration.empty() ? default_backend : acceleration, publish_beams)},
                      {"mode", "raycast"},
                      {"rateHz", 10},
                      {"rangeMeters", 20},

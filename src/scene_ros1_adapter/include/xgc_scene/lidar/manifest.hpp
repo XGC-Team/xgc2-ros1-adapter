@@ -20,6 +20,8 @@ struct SensorSpec {
   bool publish_beams = false;
 };
 
+std::string resolveBeamBackend(const std::string& backend, bool publish_beams);
+
 struct BodySpec {
   int id = 0;
   std::string name_space;

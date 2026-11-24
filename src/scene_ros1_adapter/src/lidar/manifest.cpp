@@ -12,6 +12,12 @@
 
 namespace xgc_scene::lidar {
 
+std::string resolveBeamBackend(const std::string& backend, bool publish_beams) {
+  if (publish_beams && backend == "gpu")
+    throw std::invalid_argument("GPU lidar does not support publishBeams; select cpu or auto");
+  return publish_beams && backend == "auto" ? "cpu" : backend;
+}
+
 FleetManifest parseManifest(std::string_view text,
                             const xgc2_math::scene::SensorConfig &defaults) {
   using xgc2_math::scene::SensorConfig;
@@ -103,8 +109,7 @@ FleetManifest parseManifest(std::string_view text,
     else
       throw std::invalid_argument("invalid fleet sensor mode");
     c.range = spec.get<double>("rangeMeters", c.range);
-    const double default_min = sensor.backend == "gpu" && mode == "raycast" && c.min_range == 0.0 ? 0.1 : c.min_range;
-    c.min_range = spec.get<double>("minRangeMeters", default_min);
+    c.min_range = spec.get<double>("minRangeMeters", c.min_range);
     c.h_fov_deg = spec.get<double>("hFovDeg", c.h_fov_deg);
     c.v_fov_deg = spec.get<double>("vFovDeg", c.v_fov_deg);
     c.h_res = spec.get<int>("hRes", c.h_res);
@@ -124,6 +129,9 @@ FleetManifest parseManifest(std::string_view text,
         sensor.rate_hz > 100.0)
       throw std::invalid_argument("invalid fleet sensor rate");
     sensor.publish_beams = spec.get<bool>("publishBeams", false);
+    sensor.backend = resolveBeamBackend(sensor.backend, sensor.publish_beams);
+    if (c.penetrating_heading_crop && c.scan_frame == xgc2_math::scene::ScanFrame::WorldAligned)
+      throw std::invalid_argument("headingCrop requires body_attached scanFrame");
     // WorldLidar checks spacing in all modes before resolving its
     // configuration.
     if (!std::isfinite(c.surface_spacing) || c.surface_spacing <= 0.0)

@@ -205,3 +205,20 @@ TEST(Manifest, BodyRosterIdentityGeometryAndPoseSources) {
   d["bodies"].push_back(d["bodies"][0]);
   refused(d, "body roster exceeds 512 simulated members");
 }
+
+TEST(Manifest, BeamBackendAndMinimumRange) {
+  auto doc = manifest();
+  auto& row = doc["robots"][0];
+  row["backend"] = "gpu";
+  EXPECT_EQ(parseManifest(doc.dump()).robots[0].config.min_range, 0);
+  row["minRangeMeters"] = 0.03;
+  EXPECT_EQ(parseManifest(doc.dump()).robots[0].config.min_range, 0.03);
+  for (const char* mode : {"raycast", "penetrating"}) {
+    row["mode"] = mode;
+    row["publishBeams"] = true;
+    row["backend"] = "gpu";
+    EXPECT_THROW(parseManifest(doc.dump()), std::invalid_argument);
+    row["backend"] = "auto";
+    EXPECT_EQ(parseManifest(doc.dump()).robots[0].backend, "cpu");
+  }
+}

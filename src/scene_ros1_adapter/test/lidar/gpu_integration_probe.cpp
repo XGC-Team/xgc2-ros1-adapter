@@ -132,8 +132,8 @@ void savedFrameMatrix() {
         sensor.config.scan_frame = frame;
         sensor.config.h_fov_deg = 90;
         sensor.config.v_fov_deg = 60;
-        sensor.config.min_range = .2;
-        sensor.publish_beams = mode == SensorConfig::kPenetrating;
+        sensor.config.min_range = 0;
+        sensor.publish_beams = false;
         fleet.robots.push_back(sensor);
         Output output;
         Engine engine(fleet, output);
@@ -146,19 +146,14 @@ void savedFrameMatrix() {
         if (!variant) { first = output; continue; }
         const bool aligned = frame == ScanFrame::WorldAligned;
         assert((first.points == output.points) == aligned);
-        if (sensor.publish_beams) {
-          assert((first.beams == output.beams) == aligned);
+        assert(output.beams.empty());
+        if (mode == SensorConfig::kPenetrating) {
           assert(output.points.size() == (aligned ? 24u : 12u));
-          BeamScan expected;
           for (size_t i=0; i<output.points.size(); i+=12) {
             float point[3]; std::memcpy(point, output.points.data()+i, 12);
-            expected.push({point[0],point[1],point[2]}, -1);
             if (aligned) assert(point[0] == (i==0 ? 2.f : 4.f));
             else assert(point[1] == 3.f);
           }
-          std::vector<uint8_t> bytes;
-          expected.packInto(bytes);
-          assert(bytes == output.beams);
         } else {
           assert(output.beams.empty());
           for (size_t i=0; i<output.points.size(); i+=12) {
@@ -208,10 +203,11 @@ int main(int argc, char **argv) {
       assert(result.probe->deliveries.load() == static_cast<std::size_t>(robots * rounds));
       verify_stamps(*result.probe, robots, rounds);
       if (backend == "auto") {
-        const Run cpu = run("cpu", through, robots, rounds, scene, fixed);
-        assert(cpu.completed);
-        assert(same_output(*result.probe, *cpu.probe));
-        std::cout << "PASS scene adapter auto->cpu through=" << through
+        Run selected = run("gpu", through, robots, rounds, scene, fixed);
+        const bool hardware = selected.completed;
+        if (!hardware) selected = run("cpu", through, robots, rounds, scene, fixed);
+        assert(selected.completed && same_output(*result.probe, *selected.probe));
+        std::cout << "PASS scene adapter auto->" << (hardware ? "gpu" : "cpu") << " through=" << through
                   << " native_outputs=" << result.probe->deliveries.load()
                   << " pose_identity=stamp+world_bytes\n";
       } else {

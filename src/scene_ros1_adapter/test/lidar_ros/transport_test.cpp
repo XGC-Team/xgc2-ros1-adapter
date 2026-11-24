@@ -260,11 +260,12 @@ TEST(LidarTransport, OwnedMasterTwoWorkersDemandBodiesWireLatchAndControl) {
   EXPECT_TRUE(ros::Time::isSimTime());
   const auto clock_ns = prefix + "/clock_sensor";
   const auto clock_session = lidar::parseSessionInput(Json{{"runMode", "simulation"},
-      {"robots", Json::array({{{"namespace", clock_ns}, {"binding", {{"simulationSensors", {{"simpleLidar",
+      {"robots", Json::array({{{"namespace", clock_ns}, {"source", "simulation"}, {"binding", {{"simulationSensors", {{"simpleLidar",
           {{"enabled", true}, {"mode", "depth_frustum"}, {"acceleration", "cpu"},
            {"hRes", 3}, {"vRes", 3}, {"rateHz", 10}}}}}}}}})}, {"visualizationTopics", Json::array()}}.dump());
   const auto clock_config = Parameters::parse({{"lidar_xrpc_socket", "/tmp/unused-clock.sock"}}, "xsim", clock_session, true);
   Edge clock_edge(handle, clock_config);
+  ASSERT_NE(clock_edge.engine(), nullptr);
   clock_edge.engine()->setScene({xgc2_math::scene::Obstacle::box({4, 0, 0}, {1, 4, 2})}, 1);
   unsigned clock_deliveries = 0;
   auto clock_sub = handle.subscribe<sensor_msgs::PointCloud2>(clock_ns + "/simple_lidar/points", 1,
@@ -331,6 +332,10 @@ TEST(LidarTransport, OwnedMasterTwoWorkersDemandBodiesWireLatchAndControl) {
   // Keep the other slot disabled in this consumer fixture.
   auto saved_roster = roster;
   saved_roster["robots"][1]["binding"]["simulationSensors"]["simpleLidar"] = false;
+  for (auto& robot : saved_roster["robots"]) robot["source"] = "simulation";
+  saved_roster["scene"] = {{"simulator", "xsim"}};
+  saved_roster["robots"][0]["binding"]["simulationSensors"]["simpleLidar"] = {
+      {"enabled", true}, {"acceleration", "auto"}, {"mode", "penetrating"}, {"publishBeams", true}};
   const auto roster_config = Parameters::parse({{"lidar_xrpc_socket", "/tmp/unused-roster.sock"}},
       "xsim", lidar::parseSessionInput(saved_roster.dump()), true);
   ASSERT_EQ(roster_config.manifest.robots.size(), 1u);
@@ -338,7 +343,9 @@ TEST(LidarTransport, OwnedMasterTwoWorkersDemandBodiesWireLatchAndControl) {
   Edge roster_edge(handle, roster_config);
   roster_edge.stopTimer();
   roster_edge.engine()->setScene({xgc2_math::scene::Obstacle::box({4, 0, 0}, {1, 4, 2})}, 1);
-  sensor_msgs::PointCloud2::ConstPtr roster_cloud;
+  sensor_msgs::PointCloud2::ConstPtr roster_cloud, sample_beams;
+  auto beam_sub = handle.subscribe<sensor_msgs::PointCloud2>(sampled_ns + "/simple_lidar/penetrating_beams", 1,
+      [&](const sensor_msgs::PointCloud2::ConstPtr& cloud) { sample_beams = cloud; });
   auto roster_sub = handle.subscribe<sensor_msgs::PointCloud2>(sampled_ns + "/simple_lidar/points", 1,
       [&](const sensor_msgs::PointCloud2::ConstPtr& cloud) { roster_cloud = cloud; });
   auto roster_pose = handle.advertise<geometry_msgs::PoseStamped>(sampled_ns + "/pose", 1);
@@ -350,10 +357,12 @@ TEST(LidarTransport, OwnedMasterTwoWorkersDemandBodiesWireLatchAndControl) {
   roster_pose.publish(clock_sample);
   ASSERT_TRUE(pump([&] {
     roster_edge.engine()->tick(ros::Time::now().toNSec());
-    return roster_cloud != nullptr;
+    return roster_cloud && sample_beams;
   }));
   EXPECT_EQ(roster_cloud->header.stamp, clock_sample.header.stamp);
   EXPECT_GT(roster_cloud->width, 0u);
+  EXPECT_EQ(sample_beams->width, roster_cloud->width);
+  EXPECT_EQ(sample_beams->header.stamp, roster_cloud->header.stamp);
   ASSERT_TRUE(ros::master::getTopics(topics));
   EXPECT_FALSE(std::any_of(topics.begin(), topics.end(), [&](const auto& topic) {
     return topic.name == sampled_ns + "/simple_lidar/beams" || topic.name.find(native_ns + "/simple_lidar/") == 0;

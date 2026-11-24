@@ -15,9 +15,11 @@ Edge::Edge(ros::NodeHandle& handle, const Parameters& parameters) {
   for (std::size_t i = 0; i < sensors_.size(); ++i) {
     const auto& spec = manifest.robots[i];
     auto& sensor = sensors_[i];
+    const auto beam_suffix = spec.config.mode == xgc2_math::scene::SensorConfig::kPenetrating
+        ? "/simple_lidar/penetrating_beams" : "/simple_lidar/beams";
     const auto advertise = [&](bool beams) {
       auto options = ros::AdvertiseOptions::create<sensor_msgs::PointCloud2>(
-          spec.name_space + (beams ? "/simple_lidar/beams" : "/simple_lidar/points"), 1,
+          spec.name_space + (beams ? beam_suffix : "/simple_lidar/points"), 1,
           [this, i, beams](const ros::SingleSubscriberPublisher&) {
             engine_->setDemand(i, sensors_[i].demand.change(beams, true));
           },

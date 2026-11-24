@@ -53,7 +53,7 @@ const GoldenCase
              R"json({"schemaVersion":1,"robots":[]})json"},
             {"disabled sampled object",
              R"json({"runMode":"simulation","robots":[{"slotId":"slot","assetId":"asset","assetCommitId":"frozen","name":"Robot","kind":"scout_mini","namespace":"/robot","profile":{},"binding":{"hybridSource":"simulation","simulationSensors":{"simpleLidar":{"enabled":false,"mode":"penetrating","acceleration":"gpu","publishBeams":true}}},"asset":{},"source":"simulation"}],"visualizationTopics":[]})json",
-             R"json({"schemaVersion":1,"robots":[]})json"},
+             R"json(GPU lidar does not support publishBeams; select cpu or auto)json", true},
             {"missing enabled is off",
              R"json({"runMode":"simulation","robots":[{"slotId":"slot","assetId":"asset","assetCommitId":"frozen","name":"Robot","kind":"scout_mini","namespace":"/robot","profile":{},"binding":{"hybridSource":"simulation","simulationSensors":{"simpleLidar":{"mode":"penetrating","acceleration":"gpu"}}},"asset":{},"source":"simulation"}],"visualizationTopics":[]})json",
              R"json({"schemaVersion":1,"robots":[]})json"},
@@ -190,7 +190,7 @@ const GoldenCase
              R"json({"schemaVersion":1,"robots":[]})json"},
             {"physical ignores sampled refusals",
              R"json({"runMode":"physical","robots":[{"slotId":"slot","assetId":"asset","assetCommitId":"frozen","name":"Robot","kind":"scout_mini","namespace":"/bad-","profile":{},"binding":{"hybridSource":"simulation","simulationSensors":{"simpleLidar":{"enabled":true,"mode":"penetrating","acceleration":"gpu","publishBeams":true}}},"asset":{},"source":"physical"}],"visualizationTopics":[]})json",
-             R"json({"schemaVersion":1,"robots":[]})json"},
+             R"json(GPU lidar does not support publishBeams; select cpu or auto)json", true},
             {"512 robots accepted before selection",
              R"json({"runMode":"simulation","robots":[{"slotId":"slot","assetId":"asset","assetCommitId":"frozen","name":"Robot","kind":"scout_mini","namespace":"/robot","profile":{},"binding":{"hybridSource":"simulation","simulationSensors":{"simpleLidar":false}},"asset":{},"source":"simulation"}],"visualizationTopics":[]})json",
              R"json({"schemaVersion":1,"robots":[]})json", false, 512},
@@ -636,5 +636,19 @@ TEST(Roster, SavedXsimCloudOwnsOrderedPenetratingReturnsWithEitherFrame) {
     EXPECT_TRUE(buildFleet(parseSessionInput(document.dump()), {}, true).robots.empty());
     selection["scanFrame"] = "world";
     EXPECT_THROW(buildFleet(parseSessionInput(document.dump()), {}, true), SceneError);
+  }
+}
+
+TEST(Roster, HeadingCropNeedsBodyAxesBeforeSelection) {
+  auto document = Json::parse(R"({"runMode":"simulation","scene":{"simulator":"xsim"},"robots":[{
+    "source":"simulation","namespace":"/uav","binding":{"simulationSensors":{"simpleLidar":{"enabled":true}}}}],
+    "visualizationTopics":[]})");
+  auto& row = document["robots"][0]["binding"]["simulationSensors"]["simpleLidar"];
+  for (const char* preset : {"heading_halfspace_crop","heading_cone_crop"}) {
+    row["preset"] = preset;
+    row["scanFrame"] = "world_aligned";
+    EXPECT_THROW(buildFleetJson(parseSessionInput(document.dump()),true), SceneError);
+    row["scanFrame"] = "body_attached";
+    EXPECT_EQ(buildFleetJson(parseSessionInput(document.dump()),true)["robots"].size(),1u);
   }
 }

@@ -14,6 +14,12 @@ namespace xgc_scene::lidar {
 namespace {
 using namespace xgc2_math::scene;
 
+FleetManifest resolveBackends(FleetManifest manifest) {
+  for (auto& spec : manifest.robots)
+    spec.backend = resolveBeamBackend(spec.backend, spec.publish_beams);
+  return manifest;
+}
+
 std::vector<SamplingPolicy> policiesOf(const FleetManifest &manifest) {
   std::vector<SamplingPolicy> policies;
   for (const auto &sensor : manifest.robots)
@@ -39,7 +45,7 @@ void packPoint(const Eigen::Vector3d &p, std::uint8_t *out) {
 } // namespace
 
 Engine::Engine(FleetManifest manifest, Sink &sink, EngineOptions options)
-    : manifest_(std::move(manifest)), sink_(sink), options_(options),
+    : manifest_(resolveBackends(std::move(manifest))), sink_(sink), options_(options),
       scenes_(policiesOf(manifest_)), lidars_(manifest_.robots.size()),
       policies_(lidars_.size()), body_point_bounds_(lidars_.size()),
       prepared_generation_(lidars_.size()), points_(lidars_.size()),
@@ -347,9 +353,8 @@ void Engine::scan(std::size_t sensor) {
   bool rendered = false;
   if (spec.backend != "cpu" && !cpu_fallback_[sensor]) {
     try {
-      const bool sampled_beams = point_map_ && spec.config.mode == SensorConfig::kPenetrating;
       if (spec.config.mode == SensorConfig::kDepthFrustum || spec.config.noise_std != 0 ||
-          (spec.publish_beams && !sampled_beams) || (with_bodies_[sensor] && !point_map_))
+          (with_bodies_[sensor] && !point_map_))
         throw std::runtime_error("unsupported GPU scene-adapter observation");
       auto& gpu = gpu_maps_[policies_[sensor]];
       if (!gpu) {

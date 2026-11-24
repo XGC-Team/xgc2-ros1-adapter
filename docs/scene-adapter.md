@@ -178,7 +178,8 @@ body roster or sensor settings from asset/profile facts.
 |---|---|
 | Resolved sensor and body pose topics | `geometry_msgs/PoseStamped`, frame `world`; Math validates poses and observation age. Invalid truth suppresses scans. |
 | `<namespace>/simple_lidar/points` | `sensor_msgs/PointCloud2`, float32 `x y z`, point_step 12. |
-| `<namespace>/simple_lidar/beams` | Complete raycast/depth grid or one hit per penetrating return in cloud order. Eight float32 fields `x y z dx dy dz range hit` followed by int32 `vehicle_id`, point_step 36. Static hits and misses carry ID −1. |
+| `<namespace>/simple_lidar/beams` | Complete CPU raycast/depth grid. An unobservable near hit has range zero. Eight float32 fields `x y z dx dy dz range hit` followed by int32 `vehicle_id`, point_step 36. Static hits and misses carry ID −1. |
+| `<namespace>/simple_lidar/penetrating_beams` | One CPU hit per penetrating return, in cloud order. These rays can cross occupied space. Same 36-byte record layout. |
 | `/xgc/scene/reference_cloud` | Full scene exterior XYZ reference; queue 1, latched. Engine Publish/Clear actions replace the latch. |
 
 Sensor clouds have frame `world`, height 1, width equal to the record count,
@@ -194,7 +195,9 @@ For an XSim session with a saved XYZ asset, Scene publishes the original
 reference cloud. Point-only sensors retain their PointMap observations. A
 raycast/depth robot requesting `publishBeams` gets its beams and the matching hit endpoints
 from XSim's compiled world geometry. Both topics share the scan timestamp.
-XYZ samples alone cannot supply complete rays. A saved-cloud beam session
+Auto routes any beam request to CPU. Explicit GPU accepts point-only sensors.
+Heading-crop presets require body-attached axes. Saved-cloud minimum range defaults
+to zero on both backends. XYZ samples alone cannot supply complete grid rays. A saved-cloud beam session
 needs authored raycast geometry. An explicitly declared geometry source may
 also describe an empty world, in which case static rays miss.
 

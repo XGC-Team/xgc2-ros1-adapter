@@ -38,9 +38,11 @@ the source enable control. See [Lidar fleet](../../docs/scene-adapter.md#lidar-f
 for the stdin session contract, defaults and topics. Core copies frozen session
 facts unchanged and computes no fleet manifest. With `--session-stdin`, the
 adapter reads the `sessionJson` document (at most 8 MiB) before startup and builds
-the fleet from the robot roster. Sensor clouds use `<namespace>/simple_lidar/points`
-and requested beams use `<namespace>/simple_lidar/beams`; the reference cloud
-remains latched on `/xgc/scene/reference_cloud`. Old node-level preset YAML,
+the fleet from the robot roster. Sensor clouds use `<namespace>/simple_lidar/points`.
+Ordered raycast and depth beams use `<namespace>/simple_lidar/beams`.
+Penetrating returns use `<namespace>/simple_lidar/penetrating_beams` in point-cloud
+order, including samples behind nearer surfaces. The reference cloud remains
+latched on `/xgc/scene/reference_cloud`. Old node-level preset YAML,
 topic patterns and file provisioning are not carried over.
 
 Core sources (`src/core/*.cpp`) and tests (`test/core/*_test.cpp`) are globbed.
