@@ -144,6 +144,9 @@ TEST(LidarParameters, DefaultsProfilesReferenceOnlyAndNamedErrors) {
       {"vehicle_body_radius", 0.4}}.dump();
   const auto fleet = Parameters::parse(values, "xsim", session, true);
   ASSERT_EQ(fleet.manifest.robots.size(), 1u);
+  const auto facts = fleet.facts("xsim").at("lidarSensors");
+  ASSERT_EQ(facts.size(), 1u);
+  EXPECT_EQ(facts.at(0).at("scanFrame"), "body_attached");
   EXPECT_FALSE(fleet.enabled);
   EXPECT_EQ(fleet.manifest.robots[0].config.min_range, 0.2);
   EXPECT_EQ(fleet.manifest.robots[0].config.noise_std, 0.01);

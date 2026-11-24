@@ -107,9 +107,75 @@ void verify_stamps(const Probe &probe, int robots, int rounds) {
       assert(probe.stamps[n][round] == kBaseStamp + round * kStepStamp);
   }
 }
+// Run against the same saved XYZ asset as both a raster and a penetrating
+// map. A fresh sensor for each attitude prevents a cache hit masking the test.
+void savedFrameMatrix() {
+  const float xyz[] = {2,0,0, 4,0,0, 0,3,0};
+  std::vector<uint8_t> input(sizeof xyz);
+  std::memcpy(input.data(), xyz, sizeof xyz);
+  const auto tilted = Eigen::AngleAxisd(1.5,Eigen::Vector3d::UnitZ()) *
+      Eigen::AngleAxisd(-.2,Eigen::Vector3d::UnitY()) * Eigen::AngleAxisd(.3,Eigen::Vector3d::UnitX());
+  struct Output : Sink {
+    std::vector<uint8_t> points, beams;
+    void onPoints(std::size_t, CloudView c) override { points.assign(c.data,c.data+c.byteSize()); }
+    void onBeams(std::size_t, CloudView c) override { beams.assign(c.data,c.data+c.byteSize()); }
+    void onReference(CloudView, ReferenceAction) override {}
+  };
+  for (const auto mode : {SensorConfig::kRaycast, SensorConfig::kPenetrating}) {
+    for (const auto frame : {ScanFrame::WorldAligned, ScanFrame::BodyAttached}) {
+      Output first;
+      for (int variant = 0; variant < 2; ++variant) {
+        FleetManifest fleet;
+        SensorSpec sensor;
+        sensor.backend = "gpu";
+        sensor.config.mode = mode;
+        sensor.config.scan_frame = frame;
+        sensor.config.h_fov_deg = 90;
+        sensor.config.v_fov_deg = 60;
+        sensor.config.min_range = .2;
+        sensor.publish_beams = mode == SensorConfig::kPenetrating;
+        fleet.robots.push_back(sensor);
+        Output output;
+        Engine engine(fleet, output);
+        engine.setPointCloud(input, 1);
+        xgc2_math::Pose3 p;
+        if (variant) p.orientation = tilted;
+        engine.setDemand(0,true);
+        engine.setPose(0,p,kBaseStamp);
+        assert(engine.tick(kBaseStamp) == 1 && !output.points.empty());
+        if (!variant) { first = output; continue; }
+        const bool aligned = frame == ScanFrame::WorldAligned;
+        assert((first.points == output.points) == aligned);
+        if (sensor.publish_beams) {
+          assert((first.beams == output.beams) == aligned);
+          assert(output.points.size() == (aligned ? 24u : 12u));
+          BeamScan expected;
+          for (size_t i=0; i<output.points.size(); i+=12) {
+            float point[3]; std::memcpy(point, output.points.data()+i, 12);
+            expected.push({point[0],point[1],point[2]}, -1);
+            if (aligned) assert(point[0] == (i==0 ? 2.f : 4.f));
+            else assert(point[1] == 3.f);
+          }
+          std::vector<uint8_t> bytes;
+          expected.packInto(bytes);
+          assert(bytes == output.beams);
+        } else {
+          assert(output.beams.empty());
+          for (size_t i=0; i<output.points.size(); i+=12) {
+            float point[3]; std::memcpy(point, output.points.data()+i, 12);
+            const double range = Eigen::Vector3f(point[0],point[1],point[2]).norm();
+            assert(std::abs(range - (aligned ? 2. : 3.)) < .002);
+          }
+        }
+      }
+    }
+  }
+  std::cout << "PASS saved XYZ hardware frame matrix" << std::endl;
+}
 }  // namespace
 
 int main(int argc, char **argv) {
+  if (argc == 2 && std::string(argv[1]) == "frames") { savedFrameMatrix(); return 0; }
   const int robots = argc > 2 ? std::stoi(argv[2]) : 20;
   const int rounds = argc > 2 ? 12 : 3;
   const bool fixed = argc > 3 && std::string(argv[3]) == "fixed";

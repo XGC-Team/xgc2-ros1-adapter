@@ -619,3 +619,22 @@ TEST(Roster, FullSampledFleetAtRobotAndNamespaceLimits) {
     EXPECT_STREQ("world lidar supports at most 512 robots", error.what());
   }
 }
+
+TEST(Roster, SavedXsimCloudOwnsOrderedPenetratingReturnsWithEitherFrame) {
+  const auto value = Json::parse(R"({"runMode":"simulation","scene":{"simulator":"xsim"},"robots":[{"source":"simulation",
+      "namespace":"/sample","binding":{"simulationSensors":{"simpleLidar":{"enabled":true,"preset":"bridge_equivalent",
+      "publishBeams":true}}}}],"visualizationTopics":[]})");
+  for (const auto frame : {"world_aligned", "body_attached"}) {
+    auto document = value;
+    auto& selection = document["robots"][0]["binding"]["simulationSensors"]["simpleLidar"];
+    selection["scanFrame"] = frame;
+    const auto fleet = buildFleet(parseSessionInput(document.dump()), {}, true);
+    ASSERT_EQ(fleet.robots.size(), 1u);
+    EXPECT_TRUE(fleet.robots[0].publish_beams);
+    EXPECT_EQ(fleet.robots[0].config.scan_frame, xgc2_math::scene::parseScanFrame(frame));
+    selection["mode"] = "raycast";
+    EXPECT_TRUE(buildFleet(parseSessionInput(document.dump()), {}, true).robots.empty());
+    selection["scanFrame"] = "world";
+    EXPECT_THROW(buildFleet(parseSessionInput(document.dump()), {}, true), SceneError);
+  }
+}

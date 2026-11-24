@@ -150,15 +150,12 @@ oversized input, invalid JSON or run modes are usage failures naming
 [roster.hpp](../src/scene_ros1_adapter/include/xgc_scene/lidar/roster.hpp) and its
 [legacy golden tests](../src/scene_ros1_adapter/test/lidar/roster_test.cpp).
 
-The adapter invokes `buildFleet` only in `gazebo`. It follows
-`binding.simulationSensors.simpleLidar` and, for hybrid runs,
-`binding.hybridSource`. Physical runs select no fleet. A sampled sensor is
-selected by penetrating/depth mode, requested beams, or the legacy frozen
-preset selection; a boolean/default-model lidar does not become a fleet sensor.
-The builder keeps the legacy numeric overrides and selection refusals. It
-normalizes namespaces and requires explicit `acceleration: "cpu"`; penetrating
-with beams is refused. The input roster is limited to 512 members before
-filtering. A visible semantic PointCloud2 declaration for
+For an XSim saved-cloud session, the adapter reads each simulated slot's
+`binding.simulationSensors.simpleLidar` and resolves its optional `scanFrame`
+(`body_attached` by default or `world_aligned`). Saved XYZ supplies point-only
+scans and penetrating hit records. XSim owns complete raycast/depth grids.
+For Gazebo, native ray sensors own the robot topics. The input roster limit is
+512 members before filtering. A visible semantic PointCloud2 declaration for
 `/xgc/scene/reference_cloud` adds the reference publisher, including for a
 reference-only fleet. The internal manifest is schemaVersion 1, at most 1 MiB;
 it is built inside the adapter and is not a process input.
@@ -181,7 +178,7 @@ body roster or sensor settings from asset/profile facts.
 |---|---|
 | Resolved sensor and body pose topics | `geometry_msgs/PoseStamped`, frame `world`; Math validates poses and observation age. Invalid truth suppresses scans. |
 | `<namespace>/simple_lidar/points` | `sensor_msgs/PointCloud2`, float32 `x y z`, point_step 12. |
-| `<namespace>/simple_lidar/beams` | Complete raycast/depth scan. Eight float32 fields `x y z dx dy dz range hit` followed by int32 `vehicle_id`, point_step 36. Static hits and misses carry ID −1. |
+| `<namespace>/simple_lidar/beams` | Complete raycast/depth grid or one hit per penetrating return in cloud order. Eight float32 fields `x y z dx dy dz range hit` followed by int32 `vehicle_id`, point_step 36. Static hits and misses carry ID −1. |
 | `/xgc/scene/reference_cloud` | Full scene exterior XYZ reference; queue 1, latched. Engine Publish/Clear actions replace the latch. |
 
 Sensor clouds have frame `world`, height 1, width equal to the record count,
@@ -195,7 +192,7 @@ scan buffers.
 
 For an XSim session with a saved XYZ asset, Scene publishes the original
 reference cloud. Point-only sensors retain their PointMap observations. A
-robot requesting `publishBeams` gets its beams and the matching hit endpoints
+raycast/depth robot requesting `publishBeams` gets its beams and the matching hit endpoints
 from XSim's compiled world geometry. Both topics share the scan timestamp.
 XYZ samples alone cannot supply complete rays. A saved-cloud beam session
 needs authored raycast geometry. An explicitly declared geometry source may

@@ -33,6 +33,7 @@ Json authoredLidar(const Json &robot) {
     return std::string{};
   };
   const auto mode = text("mode", {"", "raycast", "penetrating", "depth_frustum"});
+  text("scanFrame", {"body_attached", "world_aligned"});
   text("preset", {"", "bridge_equivalent", "heading_cone_crop", "heading_halfspace_crop"});
   text("acceleration", {"", "auto", "cpu", "gpu"});
   for (const auto &bound : {std::pair<const char *, double>{"rateHz", 100},
@@ -183,6 +184,7 @@ Json buildFleetJson(const SessionInput &input, bool point_cloud) {
                      {"headingCosMin", 0},
                      {"verticalSlabTan", 0},
                      {"publishBeams", publish_beams}};
+      if (lidar.contains("scanFrame")) sensor["scanFrame"] = lidar.at("scanFrame");
       if (!preset.empty()) {
         sensor["mode"] = "penetrating";
         sensor["vFovDeg"] = 180;
@@ -209,11 +211,11 @@ Json buildFleetJson(const SessionInput &input, bool point_cloud) {
         if (value != lidar.end() && value->get<double>() > 0)
           sensor[key] = *value;
       }
-      if (sensor["mode"] == "penetrating" && publish_beams)
+      if (!xsim_cloud && sensor["mode"] == "penetrating" && publish_beams)
         throw SceneError("penetrating sampled clouds have no beams");
       // Native XSim raycasts the compiled geometry and owns both outputs of a
       // complete-beam sensor. Saved XYZ and the latched reference stay here.
-      if (xsim_cloud && publish_beams) continue;
+      if (xsim_cloud && publish_beams && sensor["mode"] != "penetrating") continue;
       if (xsim_cloud) sensor["bodyId"] = body_id;
       fleet["robots"].push_back(std::move(sensor));
     } catch (const Json::exception &error) {

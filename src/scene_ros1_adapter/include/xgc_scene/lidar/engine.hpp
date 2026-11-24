@@ -97,6 +97,7 @@ public:
 private:
   void prepareSensors(std::size_t count);
   void scan(std::size_t sensor);
+  void deliverScan(std::size_t sensor);
   void composeBodyCloud(std::size_t sensor, const xgc2_math::Pose3& pose, bool gpu);
   void advance(std::size_t sensor, std::int64_t now);
   bool fresh(std::int64_t stamp, std::int64_t now) const;

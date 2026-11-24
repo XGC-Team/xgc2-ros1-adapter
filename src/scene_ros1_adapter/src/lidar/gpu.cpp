@@ -40,7 +40,10 @@ void GpuMap::scan(const xgc2_math::scene::SensorConfig& config,const xgc2_math::
   const double q[4]={pose.orientation.w(),pose.orientation.x(),pose.orientation.y(),pose.orientation.z()};
   auto grow=[](void* ctx,size_t bytes)->void* { auto& out=*static_cast<std::vector<std::uint8_t>*>(ctx);try {out.resize(bytes);return out.data();}catch(...){return nullptr;} };
   char error[512]={};
-  if(state_->api->scan(state_->renderer,p,q,stamp,&params,grow,&state_->xyzi,error,sizeof(error))) throw std::runtime_error(error);
+  const auto frame = config.scan_frame == xgc2_math::scene::ScanFrame::WorldAligned
+      ? XGC2_SENSING_WORLD_ALIGNED : XGC2_SENSING_BODY_ATTACHED;
+  if (state_->api->scan_observation(state_->renderer,p,q,stamp,&params,frame,grow,&state_->xyzi,
+                                    nullptr,0,error,sizeof(error))) throw std::runtime_error(error);
   const auto count=state_->xyzi.size()/16;xyz.resize(count*12);
   for(size_t i=0;i<count;++i) std::memcpy(xyz.data()+i*12,state_->xyzi.data()+i*16,12);
 }

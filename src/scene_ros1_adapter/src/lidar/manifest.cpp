@@ -93,6 +93,7 @@ FleetManifest parseManifest(std::string_view text,
     const std::string mode = spec.get<std::string>("mode", "raycast");
     sensor.config = defaults;
     auto &c = sensor.config;
+    c.scan_frame = xgc2_math::scene::parseScanFrame(spec.get<std::string>("scanFrame", "body_attached"));
     if (mode == "raycast")
       c.mode = SensorConfig::kRaycast;
     else if (mode == "penetrating")
@@ -102,7 +103,8 @@ FleetManifest parseManifest(std::string_view text,
     else
       throw std::invalid_argument("invalid fleet sensor mode");
     c.range = spec.get<double>("rangeMeters", c.range);
-    c.min_range = spec.get<double>("minRangeMeters", c.min_range);
+    const double default_min = sensor.backend == "gpu" && mode == "raycast" && c.min_range == 0.0 ? 0.1 : c.min_range;
+    c.min_range = spec.get<double>("minRangeMeters", default_min);
     c.h_fov_deg = spec.get<double>("hFovDeg", c.h_fov_deg);
     c.v_fov_deg = spec.get<double>("vFovDeg", c.v_fov_deg);
     c.h_res = spec.get<int>("hRes", c.h_res);
@@ -128,8 +130,6 @@ FleetManifest parseManifest(std::string_view text,
       throw std::invalid_argument(
           "scene sample spacing must be finite and > 0");
     xgc2_math::scene::resolveSensorConfig(&c);
-    sensor.publish_beams =
-        sensor.publish_beams && c.mode != SensorConfig::kPenetrating;
     result.robots.push_back(std::move(sensor));
   }
   return result;

@@ -119,7 +119,16 @@ Parameters Parameters::parse(const Json& values, const std::string& profile,
 }
 
 Json Parameters::facts(const std::string& profile) const {
-  return {{"profile", profile}, {"sensors", manifest.robots.size()},
+  Json result = {{"profile", profile}, {"sensors", manifest.robots.size()},
           {"backends", profile == "gazebo" ? Json::array({"auto", "cpu", "gpu"}) : Json::array()}};
+  for (const auto& sensor : manifest.robots) {
+    const auto& c = sensor.config;
+    using xgc2_math::scene::SensorConfig;
+    result["lidarSensors"].push_back({{"namespace", sensor.name_space}, {"scanFrame", scanFrameName(c.scan_frame)},
+        {"mode", c.mode == SensorConfig::kRaycast ? "raycast" :
+                 c.mode == SensorConfig::kPenetrating ? "penetrating" : "depth_frustum"},
+        {"publishBeams", sensor.publish_beams}});
+  }
+  return result;
 }
 }  // namespace xgc_scene::lidar_ros

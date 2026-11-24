@@ -78,7 +78,6 @@ void PointMap::scan(const xgc2_math::scene::SensorConfig& config,
   if (xyz_.empty()) return;
   query(0, position, config.range * config.range, scratch.candidates);
   const bool penetrating = config.mode == SensorConfig::kPenetrating;
-  const auto rotation = orientation.normalized().toRotationMatrix();
   const double half_h = config.h_fov_deg * pi / 360, half_v = config.v_fov_deg * pi / 360;
   if (!penetrating) {
     const auto cells = std::size_t(config.h_res) * config.v_res;
@@ -91,34 +90,36 @@ void PointMap::scan(const xgc2_math::scene::SensorConfig& config,
     output.resize(offset + 12);
     std::memcpy(output.data() + offset, xyz_.data()+3*index, 12);
   };
-  for (auto index : scratch.candidates) {
-    const auto* p = xyz_.data()+3*index;
-    const Eigen::Vector3d delta = Eigen::Vector3d(p[0], p[1], p[2]) - position;
-    const double distance = delta.norm();
-    if (distance == 0 || distance < config.min_range) continue;
-    const Eigen::Vector3d local = rotation.transpose() * delta;
-    const double azimuth = std::atan2(local.y(), local.x());
-    const double elevation = std::atan2(local.z(), std::hypot(local.x(), local.y()));
-    if (std::abs(azimuth) > half_h || std::abs(elevation) > half_v) continue;
-    if (config.penetrating_heading_crop &&
-        (delta.dot(rotation.col(0)) / distance < config.heading_cos_min ||
-         std::abs(delta.z()) > config.range * config.vertical_slab_tan)) continue;
-    if (penetrating) append(index);
-    else {
-      const auto h = std::min(config.h_res - 1, int((azimuth + half_h) / (2 * half_h) * config.h_res));
-      const auto v = std::min(config.v_res - 1, int((elevation + half_v) / (2 * half_v) * config.v_res));
-      const auto cell = std::size_t(v) * config.h_res + h;
-      scratch.hits.push_back({index,cell,distance});
-      const double cover = std::atan2(config.surface_spacing * 0.5, distance);
-      const int cover_h = int(std::ceil(cover / (2 * half_h / config.h_res)));
-      const int cover_v = int(std::ceil(cover / (2 * half_v / config.v_res)));
-      for (int y = std::max(0,v-cover_v); y <= std::min(config.v_res-1,v+cover_v); ++y)
-        for (int x = std::max(0,h-cover_h); x <= std::min(config.h_res-1,h+cover_h); ++x) {
-          auto& depth = scratch.depth[std::size_t(y)*config.h_res+x];
-          depth = std::min(depth,distance);
-        }
+  withScanAxes(config.scan_frame, orientation, [&](const auto& axes) {
+    for (auto index : scratch.candidates) {
+      const auto* p = xyz_.data()+3*index;
+      const Eigen::Vector3d delta = Eigen::Vector3d(p[0], p[1], p[2]) - position;
+      const double distance = delta.norm();
+      if (distance == 0 || distance < config.min_range) continue;
+      const Eigen::Vector3d local = axes.toLocal(delta);
+      const double azimuth = std::atan2(local.y(), local.x());
+      const double elevation = std::atan2(local.z(), std::hypot(local.x(), local.y()));
+      if (std::abs(azimuth) > half_h || std::abs(elevation) > half_v) continue;
+      if (config.penetrating_heading_crop &&
+          (local.x() / distance < config.heading_cos_min ||
+           std::abs(delta.z()) > config.range * config.vertical_slab_tan)) continue;
+      if (penetrating) append(index);
+      else {
+        const auto h = std::min(config.h_res - 1, int((azimuth + half_h) / (2 * half_h) * config.h_res));
+        const auto v = std::min(config.v_res - 1, int((elevation + half_v) / (2 * half_v) * config.v_res));
+        const auto cell = std::size_t(v) * config.h_res + h;
+        scratch.hits.push_back({index,cell,distance});
+        const double cover = std::atan2(config.surface_spacing * 0.5, distance);
+        const int cover_h = int(std::ceil(cover / (2 * half_h / config.h_res)));
+        const int cover_v = int(std::ceil(cover / (2 * half_v / config.v_res)));
+        for (int y = std::max(0,v-cover_v); y <= std::min(config.v_res-1,v+cover_v); ++y)
+          for (int x = std::max(0,h-cover_h); x <= std::min(config.h_res-1,h+cover_h); ++x) {
+            auto& depth = scratch.depth[std::size_t(y)*config.h_res+x];
+            depth = std::min(depth,distance);
+          }
+      }
     }
-  }
+  });
   if (!penetrating)
     for (const auto& hit : scratch.hits)
       if (hit.distance <= scratch.depth[hit.cell] + config.surface_spacing) append(hit.index);

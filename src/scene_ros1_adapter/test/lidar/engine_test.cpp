@@ -132,6 +132,40 @@ TEST(Engine, SavedCloudDefaultOffDoesNotRequireAnyBodyPose) {
   EXPECT_EQ(static_points, sink.points[0].back().bytes);
 }
 
+TEST(Engine, SavedPointScanFrameAndPenetratingBeamOrder) {
+  auto tilted = pose();
+  tilted.orientation = Eigen::AngleAxisd(1.5, Eigen::Vector3d::UnitZ()) *
+                       Eigen::AngleAxisd(-.2, Eigen::Vector3d::UnitY()) *
+                       Eigen::AngleAxisd(.3, Eigen::Vector3d::UnitX());
+  for (const std::string mode : {"penetrating", "raycast"}) {
+    for (auto frame : {ScanFrame::WorldAligned, ScanFrame::BodyAttached}) {
+      const bool beams = mode == "penetrating";
+      auto manifest = fleet(1, mode, beams);
+      manifest.robots[0].config.scan_frame = frame;
+      Capture sink(1);
+      Engine engine(manifest, sink);
+      engine.setPointCloud(savedPoints({2, 0, 1, 4, 0, 1, 0, 3, 1}), 1);
+      engine.setDemand(0, true);
+      engine.setPose(0, tilted, second);
+      ASSERT_EQ(engine.tick(second), 1u);
+      const auto& cloud = sink.points[0].back();
+      const auto expected = frame == ScanFrame::BodyAttached ? savedPoints({0, 3, 1}) :
+          beams ? savedPoints({2, 0, 1, 4, 0, 1}) : savedPoints({2, 0, 1});
+      EXPECT_EQ(expected, cloud.bytes);
+      if (beams) {
+        BeamScan wanted;
+        wanted.origin = tilted.position;
+        for (size_t i = 0; i < expected.size(); i += 12) {
+          float xyz[3]; std::memcpy(xyz, expected.data()+i, sizeof xyz);
+          wanted.push({xyz[0], xyz[1], xyz[2]}, -1);
+        }
+        ASSERT_EQ(sink.beams[0].size(), 1u);
+        EXPECT_EQ(packedBeams(wanted), sink.beams[0].back().bytes);
+      }
+    }
+  }
+}
+
 TEST(Engine, AnXYZPointMapCannotSupplyCompleteBeams) {
   Capture sink(1);
   Engine engine(fleet(1, "raycast", true), sink);
@@ -274,8 +308,7 @@ TEST(Engine, SharedScenesPatternsAndSerialScanIntoByteEquality) {
             EXPECT_EQ(count, delivered.count);
             EXPECT_EQ(now - 1234567, delivered.stamp);
             EXPECT_EQ(12u, delivered.step);
-            if (publish_beams &&
-                m.robots[i].config.mode != SensorConfig::kPenetrating) {
+            if (publish_beams) {
               BeamScan beams;
               beam_serial[i]->scanBeamsInto(p.position, q, others, &beams);
               EXPECT_EQ(packedBeams(beams), sink.beams[i].back().bytes);

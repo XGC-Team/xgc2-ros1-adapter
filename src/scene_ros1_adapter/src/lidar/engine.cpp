@@ -113,7 +113,7 @@ Engine::Engine(FleetManifest manifest, Sink &sink, EngineOptions options)
 
 bool Engine::setPointCloud(const std::vector<std::uint8_t>& xyz, std::uint64_t revision) {
   if (std::any_of(manifest_.robots.begin(), manifest_.robots.end(),
-                  [](const SensorSpec& sensor) { return sensor.publish_beams; }))
+                  [](const SensorSpec& sensor) { return sensor.publish_beams && sensor.config.mode != SensorConfig::kPenetrating; }))
     throw std::invalid_argument("a point map has no ray intersection geometry for complete beams");
   point_map_ = std::make_shared<PointMap>(xyz);
   // Saved-cloud targets opt in independently of their own lidar and backend.
@@ -245,7 +245,7 @@ void Engine::prepareSensors(std::size_t count) {
             : lidars_[sensor]->beamCount();
     points_[sensor].reserve(12 * bound);
     if (manifest_.robots[sensor].publish_beams)
-      beams_[sensor].reserve(36 * lidars_[sensor]->beamCount());
+      beams_[sensor].reserve(36 * bound);
     prepared_generation_[sensor] = preparation_generation_;
     --pending_sensors_;
   }
@@ -320,120 +320,102 @@ void Engine::deliverReference(std::int64_t now) {
 }
 
 void Engine::scan(std::size_t sensor) {
-  const auto p = sensorWorldPose(poses_[sensor], xgc2_math::Pose3{});
-  Eigen::Quaterniond q = p.orientation.normalized();
-  if (options_.yaw_only) {
+  const auto& spec = manifest_.robots[sensor];
+  const auto& p = poses_[sensor];
+  const bool aligned = spec.config.scan_frame == ScanFrame::WorldAligned;
+  Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
+  if (!aligned) q = p.orientation.normalized();
+  if (!aligned && options_.yaw_only) {
     const Eigen::Vector3d x = q * Eigen::Vector3d::UnitX();
     q = Eigen::AngleAxisd(std::atan2(x.y(), x.x()), Eigen::Vector3d::UnitZ());
   }
-  const bool reusable = !with_bodies_[sensor] && !manifest_.robots[sensor].publish_beams &&
-      lidars_[sensor]->config().noise_std == 0;
-  auto& cache=observation_cache_[sensor];
-  if(reusable && cache.generation==preparation_generation_ &&
-     (cache.pose.position.array()==p.position.array()).all() &&
-     (cache.pose.orientation.coeffs().array()==q.coeffs().array()).all()) {
-    sink_.onPoints(sensor,{points_[sensor].data(),points_[sensor].size()/12,stamps_[sensor],12,scenes_.revision()});
+  const bool reusable = !with_bodies_[sensor] && spec.config.noise_std == 0;
+  auto& cache = observation_cache_[sensor];
+  if (reusable && cache.generation == preparation_generation_ &&
+      (cache.pose.position.array() == p.position.array()).all() &&
+      (cache.pose.orientation.coeffs().array() == q.coeffs().array()).all()) {
+    deliverScan(sensor);
     return;
   }
-  const auto remember=[&]{if(reusable){cache.pose={p.position,q};cache.generation=preparation_generation_;}};
-  const auto& spec=manifest_.robots[sensor];
-  auto &others = others_[sensor];
+  auto& others = others_[sensor];
   others.clear();
   if (with_bodies_[sensor])
-    for (const auto &body : body_snapshot_)
+    for (const auto& body : body_snapshot_)
       if (body.id != spec.body_id) others.push_back(body);
-  if(spec.backend != "cpu" && !cpu_fallback_[sensor]) {
+
+  auto& points = points_[sensor];
+  bool rendered = false;
+  if (spec.backend != "cpu" && !cpu_fallback_[sensor]) {
     try {
+      const bool sampled_beams = point_map_ && spec.config.mode == SensorConfig::kPenetrating;
       if (spec.config.mode == SensorConfig::kDepthFrustum || spec.config.noise_std != 0 ||
-          spec.publish_beams || (with_bodies_[sensor] && !point_map_))
-        throw std::runtime_error("The GPU point renderer does not implement depth, noise, beams or dynamic bodies");
-      auto& gpu=gpu_maps_[policies_[sensor]];
-      if(!gpu) {
-        if (point_map_) gpu.reset(new GpuMap(point_map_->xyz(),spec.config));
-        else gpu.reset(new GpuMap(sensorScene(sensor),spec.config));
+          (spec.publish_beams && !sampled_beams) || (with_bodies_[sensor] && !point_map_))
+        throw std::runtime_error("unsupported GPU scene-adapter observation");
+      auto& gpu = gpu_maps_[policies_[sensor]];
+      if (!gpu) {
+        if (point_map_) gpu = std::make_unique<GpuMap>(point_map_->xyz(), spec.config);
+        else gpu = std::make_unique<GpuMap>(sensorScene(sensor), spec.config);
       }
-      gpu->scan(spec.config,{p.position,q},double(stamps_[sensor])*1e-9,points_[sensor]);
-      if (point_map_) composeBodyCloud(sensor, {p.position, q}, true);
-      remember();
-      sink_.onPoints(sensor,{points_[sensor].data(),points_[sensor].size()/12,stamps_[sensor],12,scenes_.revision()});
-      return;
-    } catch(const std::exception& error) { if(spec.backend != "auto") throw; cpu_fallback_[sensor]=true; }
-  }
-  if (point_map_) {
-    point_map_->scan(spec.config, p.position, q, point_scratch_[sensor], points_[sensor]);
-    composeBodyCloud(sensor, {p.position, q}, false);
-    remember();
-    sink_.onPoints(sensor, {points_[sensor].data(), points_[sensor].size()/12,
-                           stamps_[sensor], 12, scenes_.revision()});
-    return;
-  }
-  auto &points = points_[sensor];
-  std::size_t count = 0;
-  if (!manifest_.robots[sensor].publish_beams ||
-      lidars_[sensor]->config().mode == SensorConfig::kPenetrating) {
-    count = lidars_[sensor]->scanInto(p.position, q, others, false, &points);
-  } else {
-    auto &scan = beam_scans_[sensor].scan;
-    lidars_[sensor]->scanBeamsInto(p.position, q, others, &scan);
-    // Byte writes can alias scan storage from the compiler's point of view.
-    // Local headers avoid reloading origins and pointers for every record.
-    const auto beam_count = scan.size();
-    const Eigen::Vector3d origin = scan.origin;
-    const auto *directions = scan.direction.data();
-    const auto *ranges = scan.range.data();
-    const auto *hits = scan.hit.data();
-    count = static_cast<std::size_t>(
-        std::count(scan.hit.begin(), scan.hit.end(), std::uint8_t{1}));
-    points.resize(12 * count);
-    auto *point_bytes = points.data();
-    std::size_t hit = 0;
-    for (std::size_t i = 0; i < beam_count; ++i)
-      if (hits[i])
-        packPoint(origin + ranges[i] * directions[i], point_bytes + 12 * hit++);
-    sink_.onPoints(sensor, {points.data(), count, stamps_[sensor], 12,
-                            scenes_.revision()});
-    auto &beams = beams_[sensor];
-    beams.resize(36 * beam_count);
-    auto *beam_bytes = beams.data();
-    const float ox = static_cast<float>(origin.x());
-    const float oy = static_cast<float>(origin.y());
-    const float oz = static_cast<float>(origin.z());
-    for (std::size_t i = 0; i < beam_count; ++i) {
-      const auto &d = directions[i];
-      const float record[8] = {ox,
-                               oy,
-                               oz,
-                               static_cast<float>(d.x()),
-                               static_cast<float>(d.y()),
-                               static_cast<float>(d.z()),
-                               static_cast<float>(ranges[i]),
-                               static_cast<float>(hits[i])};
-      std::memcpy(beam_bytes + 36 * i, record, sizeof record);
-      std::memcpy(beam_bytes + 36 * i + 32, &scan.vehicle_id[i], sizeof(std::int32_t));
+      gpu->scan(spec.config, {p.position, q}, double(stamps_[sensor])*1e-9, points);
+      rendered = true;
+    } catch (const std::exception&) {
+      if (spec.backend != "auto") throw;
+      cpu_fallback_[sensor] = true;
     }
-    sink_.onBeams(sensor, {beams.data(), beam_count, stamps_[sensor], 36,
-                           scenes_.revision()});
-    return;
   }
-  remember();
-  sink_.onPoints(
-      sensor, {points.data(), count, stamps_[sensor], 12, scenes_.revision()});
+  auto& scan = beam_scans_[sensor].scan;
+  if (point_map_) {
+    if (!rendered) point_map_->scan(spec.config, p.position, q, point_scratch_[sensor], points);
+    composeBodyCloud(sensor, {p.position, q}, rendered);
+  } else if (!rendered) {
+    if (spec.publish_beams) lidars_[sensor]->scanBeamsInto(p.position, q, others, &scan, false, &points);
+    else lidars_[sensor]->scanInto(p.position, q, others, false, &points);
+  }
+  if (spec.publish_beams) scan.packInto(beams_[sensor]);
+  if (reusable) {
+    cache.pose = {p.position, q};
+    cache.generation = preparation_generation_;
+  }
+  deliverScan(sensor);
+}
+
+void Engine::deliverScan(std::size_t sensor) {
+  auto& points = points_[sensor];
+  sink_.onPoints(sensor, {points.data(), points.size()/12, stamps_[sensor], 12, scenes_.revision()});
+  if (manifest_.robots[sensor].publish_beams) {
+    auto& bytes = beams_[sensor];
+    sink_.onBeams(sensor, {bytes.data(), bytes.size()/36, stamps_[sensor], 36, scenes_.revision()});
+  }
 }
 
 void Engine::composeBodyCloud(std::size_t sensor, const xgc2_math::Pose3& pose, bool gpu) {
   const auto& bodies = others_[sensor];
-  if (bodies.empty()) return;
+  const bool beams_requested = manifest_.robots[sensor].publish_beams;
+  if (bodies.empty() && !beams_requested) return;
   const auto& config = lidars_[sensor]->config();
   auto& points = points_[sensor];
   if (config.mode == SensorConfig::kPenetrating) {
+    auto& scan = beam_scans_[sensor].scan;
+    if (beams_requested) {
+      scan.clear();
+      scan.origin = pose.position;
+      scan.reserve(points.size()/12 + body_point_bounds_[sensor]);
+      for (std::size_t i = 0; i < points.size(); i += 12) {
+        float xyz[3];
+        std::memcpy(xyz, points.data() + i, sizeof xyz);
+        scan.push({xyz[0], xyz[1], xyz[2]}, -1);
+      }
+    }
     struct Append {
       std::vector<std::uint8_t>& bytes;
-      void push(const Eigen::Vector3d& point, int) {
+      BeamScan* beams;
+      void push(const Eigen::Vector3d& point, int id) {
+        if (beams) beams->push(point, id);
         const auto offset = bytes.size();
         bytes.resize(offset + 12);
         packPoint(point, bytes.data() + offset);
       }
-    } sink{points};
+    } sink{points, beams_requested ? &scan : nullptr};
     sampleBodyReturns(config, pose.position, pose.orientation, bodies, sink);
     return;
   }
@@ -478,21 +460,22 @@ void Engine::composeBodyCloud(std::size_t sensor, const xgc2_math::Pose3& pose, 
   constexpr double pi = 3.14159265358979323846;
   const double half_h = config.h_fov_deg * pi / 360;
   const double half_v = config.v_fov_deg * pi / 360;
-  const auto rotation = pose.orientation.normalized().toRotationMatrix();
-  const auto& depth = point_scratch_[sensor].depth;
-  for (std::size_t i = 0; i < directions.size(); ++i) {
-    const auto& d = directions[i];
-    scan.direction[i] = rotation * d;
-    const double azimuth = std::atan2(d.y(), d.x());
-    const double elevation = std::atan2(d.z(), std::hypot(d.x(), d.y()));
-    const int h = std::clamp(int((azimuth + half_h) / (2 * half_h) * config.h_res), 0, config.h_res - 1);
-    const int v = half_v > 0 ? std::clamp(int((elevation + half_v) / (2 * half_v) * config.v_res), 0, config.v_res - 1) : 0;
-    const auto cell = std::size_t(v) * config.h_res + h;
-    if (cell < depth.size() && depth[cell] < config.range) {
-      scan.hit[i] = 1;
-      scan.range[i] = depth[cell];
+  withScanAxes(config.scan_frame, pose.orientation, [&](const auto& axes) {
+    const auto& depth = point_scratch_[sensor].depth;
+    for (std::size_t i = 0; i < directions.size(); ++i) {
+      const auto& d = directions[i];
+      scan.direction[i] = axes.toWorld(d);
+      const double azimuth = std::atan2(d.y(), d.x());
+      const double elevation = std::atan2(d.z(), std::hypot(d.x(), d.y()));
+      const int h = std::clamp(int((azimuth + half_h) / (2 * half_h) * config.h_res), 0, config.h_res - 1);
+      const int v = half_v > 0 ? std::clamp(int((elevation + half_v) / (2 * half_v) * config.v_res), 0, config.v_res - 1) : 0;
+      const auto cell = std::size_t(v) * config.h_res + h;
+      if (cell < depth.size() && depth[cell] < config.range) {
+        scan.hit[i] = 1;
+        scan.range[i] = depth[cell];
+      }
     }
-  }
+  });
   mergeBodyRays(config, bodies, &scan);
   for (std::size_t i = 0; i < scan.size(); ++i)
     if (scan.hit[i] && scan.vehicle_id[i] >= 0) {
