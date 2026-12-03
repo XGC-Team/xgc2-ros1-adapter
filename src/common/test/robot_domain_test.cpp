@@ -211,9 +211,9 @@ TEST(PositioningLiveness, RepeatedFramesAgeOutAndClockRewindStartsANewWindow) {
   EXPECT_EQ(PositioningHealthState::kTimedOut, health.evaluate(.111).state);
 }
 
-TEST(PositioningLiveness, Uses250msDefaultTimeoutAndFourWayHealthTruth) {
+TEST(PositioningLiveness, UsesOneSecondDefaultTimeoutAndFourWayHealthTruth) {
   PositioningHealthConfig default_config;
-  EXPECT_DOUBLE_EQ(0.25, default_config.timeout_seconds);
+  EXPECT_DOUBLE_EQ(1.0, default_config.timeout_seconds);
 
   PositioningHealthConfig parsed_config;
   std::string error;
@@ -222,14 +222,14 @@ TEST(PositioningLiveness, Uses250msDefaultTimeoutAndFourWayHealthTruth) {
        {"positioning_comparison_threshold_m", "0.05"}},
       &parsed_config, &error))
       << error;
-  EXPECT_DOUBLE_EQ(0.25, parsed_config.timeout_seconds);
+  EXPECT_DOUBLE_EQ(1.0, parsed_config.timeout_seconds);
 
   PositioningHealthWindow window(parsed_config);
   for (int frame = 0; frame < 6; ++frame) {
     window.recordPose(1.0 + frame * 0.02, 1.0 + frame * 0.1, 2.0, 3.0);
   }
-  EXPECT_EQ(PositioningHealthState::kActive, window.evaluate(1.349).state);
-  EXPECT_EQ(PositioningHealthState::kTimedOut, window.evaluate(1.351).state);
+  EXPECT_EQ(PositioningHealthState::kActive, window.evaluate(2.099).state);
+  EXPECT_EQ(PositioningHealthState::kTimedOut, window.evaluate(2.101).state);
 
   // Even when MAVLink #230 reports all healthy positive flags, ev_fusion_state
   // MUST remain "UNKNOWN" and never be inferred from #230 or proximity.

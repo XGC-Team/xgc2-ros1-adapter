@@ -56,8 +56,10 @@ enum class PositioningHealthReason {
 struct PositioningHealthConfig {
   std::size_t frame_number = 5u;
   double comparison_threshold_m = 1.0e-10;
-  double timeout_seconds = 0.25;
+  double timeout_seconds = 1.0;
 };
+
+double monotonicPositioningNowSeconds();
 
 struct PositioningHealthResult {
   PositioningHealthState state = PositioningHealthState::kUnspecified;

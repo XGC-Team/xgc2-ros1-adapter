@@ -410,8 +410,16 @@ bool loadPositioningLivenessConfig(
     const xgc2_ros1_robot_adapter::RobotConfig &config,
     xgc2_ros1_robot_adapter::PositioningHealthConfig *output,
     std::string *error) {
-  return xgc2_ros1_robot_adapter::parsePositioningHealthConfig(
-      config.parameters, output, error);
+  if (!xgc2_ros1_robot_adapter::parsePositioningHealthConfig(
+          config.parameters, output, error)) {
+    return false;
+  }
+  const double profile_stale_s =
+      channelStaleAfterSeconds(config.profile_id, "state.mocap.pose");
+  if (std::isfinite(profile_stale_s) && profile_stale_s > output->timeout_seconds) {
+    output->timeout_seconds = profile_stale_s;
+  }
+  return xgc2_ros1_robot_adapter::validPositioningHealthConfig(*output, error);
 }
 
 bool validVisionPose(const geometry_msgs::PoseStamped &message) {
@@ -1224,15 +1232,20 @@ bool RobotRuntime::installZenohLocalization(std::string *error) {
         self->zenohPoseCallback(sample);
     };
   }
-  if (channelRequired("state.mocap.velocity") ||
-      channelRequired("state.mocap.speed")) {
+  // Never subscribe to VRPN velocity or acceleration over Wi-Fi on physical aircraft:
+  // only pose is forwarded over Zenoh to protect 5 GHz flight airtime.
+  const bool allow_zenoh_derivatives =
+      profile_id_ != "px4-multirotor.physical.vrpn";
+  if (allow_zenoh_derivatives &&
+      (channelRequired("state.mocap.velocity") ||
+       channelRequired("state.mocap.speed"))) {
     callbacks.velocity = [weak_self](
                              const xgc2_ros1_robot_adapter::ZenohVelocitySample &sample) {
       if (const auto self = weak_self.lock())
         self->zenohVelocityCallback(sample);
     };
   }
-  if (channelRequired("state.mocap.acceleration")) {
+  if (allow_zenoh_derivatives && channelRequired("state.mocap.acceleration")) {
     callbacks.acceleration = [weak_self](
                                  const xgc2_ros1_robot_adapter::ZenohAccelerationSample &sample) {
       if (const auto self = weak_self.lock())
@@ -1608,11 +1621,12 @@ void RobotRuntime::emitPositionErrorLocked(
 }
 
 void RobotRuntime::setPositioningHealthLocked(
-    const ros::WallTime &now,
+    const ros::WallTime & /*now*/,
     xgc::semantic::common::v1::VehicleHealth *payload) const {
   if (payload == nullptr)
     return;
-  const auto result = positioning_health_.evaluate(now.toSec());
+  const auto result = positioning_health_.evaluate(
+      xgc2_ros1_robot_adapter::monotonicPositioningNowSeconds());
   auto *positioning = payload->mutable_positioning();
   using Health = xgc::semantic::common::v1::PositioningHealth;
   using Reason = xgc2_ros1_robot_adapter::PositioningHealthReason;
@@ -1629,7 +1643,7 @@ void RobotRuntime::setPositioningHealthLocked(
   case State::kTimedOut:
     positioning->set_state(Health::POSITIONING_STATE_TIMED_OUT);
     addFault(payload, "mocap.position.timeout",
-             "VRPN pose exceeded the 250 ms freshness boundary", 2);
+             "VRPN pose exceeded the freshness boundary", 2);
     break;
   default:
     positioning->set_state(Health::POSITIONING_STATE_UNSPECIFIED);
@@ -1798,6 +1812,8 @@ void RobotRuntime::mocapPoseCallback(
     return;
   std::vector<xgc::robot::v1::RobotMessage> output;
   const ros::WallTime now = ros::WallTime::now();
+  const double steady_now_s =
+      xgc2_ros1_robot_adapter::monotonicPositioningNowSeconds();
   geometry_msgs::PoseStamped projected;
   geometry_msgs::PoseStamped vision_payload;
   bool publish_canonical = false;
@@ -1813,7 +1829,7 @@ void RobotRuntime::mocapPoseCallback(
       has_mocap_pose_observation_ = true;
       latest_mocap_pose_invalid_ = true;
       ++invalid_mocap_pose_count_;
-      last_mocap_pose_rx_wall_ = now;
+      last_mocap_pose_rx_steady_s_ = steady_now_s;
       has_vision_pose_ = false;
       has_vision_source_time_ = false;
       position_error_.clear();
@@ -1847,7 +1863,7 @@ void RobotRuntime::mocapPoseCallback(
         }
       }
     } else {
-      const auto prior_positioning = positioning_health_.evaluate(now.toSec());
+      const auto prior_positioning = positioning_health_.evaluate(steady_now_s);
       if (has_mocap_pose_observation_ &&
           prior_positioning.state ==
               xgc2_ros1_robot_adapter::PositioningHealthState::kTimedOut) {
@@ -1857,7 +1873,7 @@ void RobotRuntime::mocapPoseCallback(
       has_projected_mocap_pose_ = true;
       has_mocap_pose_observation_ = true;
       latest_mocap_pose_invalid_ = false;
-      last_mocap_pose_rx_wall_ = now;
+      last_mocap_pose_rx_steady_s_ = steady_now_s;
       const bool bounded_frame =
           projected.header.frame_id.size() <=
           xgc2_ros1_robot_adapter::kMaximumTelemetryItemBytes;
@@ -1872,7 +1888,7 @@ void RobotRuntime::mocapPoseCallback(
       }
 
       positioning_health_.recordPose(
-          now.toSec(), projected.pose.position.x,
+          steady_now_s, projected.pose.position.x,
           projected.pose.position.y, projected.pose.position.z);
       publish_canonical = true;
 
@@ -2724,12 +2740,14 @@ RobotRuntime::healthTruthLocked(const ros::WallTime &now) const {
       sourceIsFresh(mavros_state_last_seen_, now, health_stale_after);
   const bool online = px4IsOnline(has_mavros_state_, health_state_fresh,
                                   mavros_state_.connected);
-  const auto pos_result = positioning_health_.evaluate(now.toSec());
+  const double steady_now_s =
+      xgc2_ros1_robot_adapter::monotonicPositioningNowSeconds();
+  const auto pos_result = positioning_health_.evaluate(steady_now_s);
   const double timeout_seconds = positioning_health_.config().timeout_seconds;
   const bool input_timed_out =
-      !has_mocap_pose_observation_ || last_mocap_pose_rx_wall_.isZero() ||
-      now < last_mocap_pose_rx_wall_ ||
-      (now - last_mocap_pose_rx_wall_).toSec() >= timeout_seconds;
+      !has_mocap_pose_observation_ || last_mocap_pose_rx_steady_s_ < 0.0 ||
+      steady_now_s < last_mocap_pose_rx_steady_s_ ||
+      (steady_now_s - last_mocap_pose_rx_steady_s_) >= timeout_seconds;
 
   const geometry_msgs::Quaternion *fc_orientation =
       onlineFcOrientationLocked(now, online);

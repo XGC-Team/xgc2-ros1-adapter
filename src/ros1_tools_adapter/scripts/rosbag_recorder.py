@@ -2224,45 +2224,46 @@ try:
                 write_manifest(manifest)
             exit_code = child.returncode
             break
-        if not signal_delivered and recorded_bytes() >= stop_limit_bytes:
-            capacity_state["limitReached"] = True
-            capacity_state["stopReason"] = "stop_limit_bytes"
-            manifest["capacityLimitReached"] = True
-            manifest["capacityStopReason"] = capacity_state["stopReason"]
-            forward(signal.SIGTERM, None)
-            if "stopRequestedAt" not in manifest:
-                manifest["stopRequestedAt"] = utc_now()
-                manifest["stopRequestSignal"] = forwarded_signal
-                arm_wake.set()
-            changed = True
         now = time.monotonic()
         if not signal_delivered and now >= next_disk_check:
             next_disk_check = now + LIVE_DISK_GUARD_INTERVAL_SECONDS
-            def _stop_recorder_for_low_space(_event):
-                # Stop ONLY the native rosbag recorder child gracefully so it
-                # closes and renames readable bag volumes; flight control is never signaled.
-                try:
-                    write_capacity_notice(manifest)
-                except OSError as exc:
-                    print("recorder capacity notice could not be stored (%s)" % type(exc).__name__, file=sys.stderr, flush=True)
-                forward(signal.SIGINT, None)
+            if recorded_bytes() >= stop_limit_bytes:
+                capacity_state["limitReached"] = True
+                capacity_state["stopReason"] = "stop_limit_bytes"
+                manifest["capacityLimitReached"] = True
+                manifest["capacityStopReason"] = capacity_state["stopReason"]
+                forward(signal.SIGTERM, None)
                 if "stopRequestedAt" not in manifest:
                     manifest["stopRequestedAt"] = utc_now()
                     manifest["stopRequestSignal"] = forwarded_signal
                     arm_wake.set()
-            probe_changed, _probe_event = _monitor_disk_space(
-                output_directory,
-                soft_reserve_bytes,
-                capacity_state,
-                manifest,
-                phase="live",
-                host=manifest["targetId"],
-                rec_id=recording_id or "",
-                on_low_space=_stop_recorder_for_low_space,
-                facts_observer=facts,
-            )
-            if probe_changed:
                 changed = True
+            if not signal_delivered:
+                def _stop_recorder_for_low_space(_event):
+                    # Stop ONLY the native rosbag recorder child gracefully so it
+                    # closes and renames readable bag volumes; flight control is never signaled.
+                    try:
+                        write_capacity_notice(manifest)
+                    except OSError as exc:
+                        print("recorder capacity notice could not be stored (%s)" % type(exc).__name__, file=sys.stderr, flush=True)
+                    forward(signal.SIGINT, None)
+                    if "stopRequestedAt" not in manifest:
+                        manifest["stopRequestedAt"] = utc_now()
+                        manifest["stopRequestSignal"] = forwarded_signal
+                        arm_wake.set()
+                probe_changed, _probe_event = _monitor_disk_space(
+                    output_directory,
+                    soft_reserve_bytes,
+                    capacity_state,
+                    manifest,
+                    phase="live",
+                    host=manifest["targetId"],
+                    rec_id=recording_id or "",
+                    on_low_space=_stop_recorder_for_low_space,
+                    facts_observer=facts,
+                )
+                if probe_changed:
+                    changed = True
         if changed:
             write_manifest(manifest)
             if capacity_state["stopReason"] == "low_free_space" and not capacity_state.get("stopSignalled"):

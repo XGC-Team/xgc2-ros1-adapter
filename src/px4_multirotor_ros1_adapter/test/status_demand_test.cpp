@@ -1177,9 +1177,9 @@ TEST(StatusDemand, FrozenAdvancingStampAndRecoveryJumpReportHealthWithoutGatingV
   ASSERT_TRUE(error.ParseFromString(frames.back().message().payload().value()));
   EXPECT_NEAR(4.443, error.meters(), 1e-9);
 
-  // At 115 ms (< 250 ms), state.health MUST remain ACTIVE; exceeding 250 ms
+  // At 250 ms (< 1.0 s), state.health MUST remain ACTIVE; exceeding 1.0 s
   // transitions state.health to TIMED_OUT.
-  std::this_thread::sleep_for(std::chrono::milliseconds(115));
+  std::this_thread::sleep_for(std::chrono::milliseconds(250));
   source.demand({});
   before = source.messages().size();
   source.demand({"state.health"});
@@ -1189,7 +1189,7 @@ TEST(StatusDemand, FrozenAdvancingStampAndRecoveryJumpReportHealthWithoutGatingV
   EXPECT_EQ(Health::POSITIONING_STATE_ACTIVE, health.positioning().state());
   EXPECT_FALSE(has_fault(health, "mocap.position.timeout"));
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(155));
+  std::this_thread::sleep_for(std::chrono::milliseconds(800));
   source.demand({});
   before = source.messages().size();
   source.demand({"state.health"});
@@ -1435,8 +1435,8 @@ TEST(StatusDemand, ValidPosesAfterInvalidOrOutagePublishImmediatelyWithoutHold) 
                    0.0, 1.0, ros::Time(20.04));
   wait_counts(1u, 3u);
 
-  // Outage beyond 250 ms timeout.
-  std::this_thread::sleep_for(std::chrono::milliseconds(270));
+  // Outage beyond 1.0 s positioning timeout.
+  std::this_thread::sleep_for(std::chrono::milliseconds(1050));
 
   // Single valid pose with a large 5.0 m jump MUST pass through immediately on
   // frame 1 with zero VisionInjectionGate multi-frame hold.
@@ -1532,11 +1532,11 @@ TEST(StatusDemand,
         source.health().second);
   }
 
-  // Wait past both the 250 ms positioning timeout and the 500 ms (2 Hz)
+  // Wait past both the 1.0 s positioning timeout and the 500 ms (2 Hz)
   // state.health cadence from the initial snapshot; next scheduled periodic
   // health emits TIMED_OUT AND preserves the prior transient invalid anomaly.
   source.clearMessages();
-  std::this_thread::sleep_for(std::chrono::milliseconds(420));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1050));
   source.state();
   source.periodic();
   ASSERT_EQ(1u, count_health_messages());
@@ -2074,10 +2074,10 @@ TEST(StatusDemand, MultiUavSingleProcessIsolatesVisionPassThroughAndHealth) {
   std::size_t e1 = 6, e2 = 6, e3 = 6;
   wait_counts(e1, e2, e3);
 
-  // Silence uav1 for 270 ms (> 250 ms) while keeping uav2 and uav3 alive every 45 ms.
-  for (int k = 0; k < 6; ++k) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(45));
-    t2 += 0.045; t3 += 0.045;
+  // Silence uav1 for 1080 ms (> 1.0 s) while keeping uav2 and uav3 alive every 90 ms.
+  for (int k = 0; k < 12; ++k) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(90));
+    t2 += 0.090; t3 += 0.090;
     uav2.mocapPose(2.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, ros::Time(t2));
     uav3.mocapPose(3.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, ros::Time(t3));
     ++e2; ++e3;

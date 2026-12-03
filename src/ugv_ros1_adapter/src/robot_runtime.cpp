@@ -1525,7 +1525,8 @@ void RobotRuntime::poseCallback(
     vrpn_orientation_ = projected.pose.orientation;
     has_vrpn_orientation_ = true;
     positioning_health_.recordPose(
-        now.toSec(), projected.pose.position.x, projected.pose.position.y,
+        xgc2_ros1_robot_adapter::monotonicPositioningNowSeconds(),
+        projected.pose.position.x, projected.pose.position.y,
         projected.pose.position.z);
     recordSourceLocked("vrpn.position", now);
     if (latest_pose_ && channelEnabled("vrpn.position") &&
@@ -2328,7 +2329,8 @@ RobotRuntime::healthLocked(const ros::WallTime &now) const {
                      sourceFreshLocked(liveness_channel, now);
   xgc::semantic::common::v1::VehicleHealth payload;
   payload.set_online(fresh);
-  const auto positioning = positioning_health_.evaluate(now.toSec());
+  const auto positioning = positioning_health_.evaluate(
+      xgc2_ros1_robot_adapter::monotonicPositioningNowSeconds());
   setPositioningHealth(positioning, payload.mutable_positioning());
   if (positioning.state ==
       xgc2_ros1_robot_adapter::PositioningHealthState::kFrozen) {
@@ -2337,7 +2339,7 @@ RobotRuntime::healthLocked(const ros::WallTime &now) const {
   } else if (positioning.state ==
              xgc2_ros1_robot_adapter::PositioningHealthState::kTimedOut) {
     addFault(&payload, "mocap.position.timeout",
-             "VRPN pose exceeded the XGC1 250 ms freshness boundary", 2);
+             "VRPN pose exceeded the freshness boundary", 2);
   }
   const std::string source_name = chassis_reporting ? " chassis status" : " IMU";
   const std::string fault_source = chassis_reporting ? ".status" : ".imu";

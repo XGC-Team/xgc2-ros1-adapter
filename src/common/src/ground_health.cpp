@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <exception>
@@ -181,12 +182,18 @@ bool parsePositioningHealthConfig(
   } catch (const std::exception &) {
     return fail(error, "positioning health parameters are not canonical numbers");
   }
-  // Keep the 250 ms freshness boundary fixed in the detector.
-  candidate.timeout_seconds = 0.25;
+  // Default to a 1.0 s monotonic freshness boundary (callers may widen from profile stale timeout).
+  candidate.timeout_seconds = 1.0;
   if (!validPositioningHealthConfig(candidate, error))
     return false;
   *config = candidate;
   return true;
+}
+
+double monotonicPositioningNowSeconds() {
+  return std::chrono::duration<double>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
 }
 
 PositioningHealthWindow::PositioningHealthWindow(PositioningHealthConfig config)

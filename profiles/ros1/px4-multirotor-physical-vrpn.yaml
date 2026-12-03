@@ -326,9 +326,6 @@ channels:
   - state.pose
   - state.mocap.pose
   - state.vision.pose
-  - state.mocap.velocity
-  - state.mocap.acceleration
-  - state.mocap.speed
   - state.localization.error
   - state.velocity
   - state.imu

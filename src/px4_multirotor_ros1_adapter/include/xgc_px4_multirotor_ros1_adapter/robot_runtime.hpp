@@ -347,7 +347,7 @@ private:
   std::uint64_t reported_timeout_transition_count_ = 0u;
   std::uint64_t reported_attitude_divergence_count_ = 0u;
   std::uint64_t reported_estimator_degraded_count_ = 0u;
-  ros::WallTime last_mocap_pose_rx_wall_;
+  double last_mocap_pose_rx_steady_s_ = -1.0;
   xgc2_ros1_robot_adapter::VisionOutputState vision_output_state_ =
       xgc2_ros1_robot_adapter::VisionOutputState::kDisabled;
   geometry_msgs::PoseStamped latest_vision_pose_;
