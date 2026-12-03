@@ -359,9 +359,13 @@ def record_arguments(document):
         ["/usr/lib/xgc2/xgc-storage", "record-archive"], input=json_bytes({
             "session": {name: context[name] for name in (
                 "experimentResourceId", "experimentName", "runMode")},
-            "run": {"id": os.environ["XGC_RECORDER_RUN_ID"]}, "kind": "rosbag"
+            "run": {"id": os.environ["XGC_RECORDER_RUN_ID"]}, "kind": "rosbag",
+            "capacity": {"reserveBytes": (p["minFreeSpaceGiB"] << 30) + (512 << 20),
+                         "estimatedBytes": min(manifest["estimatedBytes"] or (256 << 20), manifest.get("scientificTotalLimitBytes", p["splitSizeMiB"] * (1 << 20) * p["maxSplits"]))}
         }), timeout=10))
     os.environ["XGC_USER_FILES_DIR"] = archive["userFilesDir"]
+    if "capacityFreeBytes" in archive:
+        manifest["admissionFreeBytes"] = archive["capacityFreeBytes"]
     os.environ["ROS_MASTER_URI"] = p["rosMasterUri"]
     os.environ.pop("XGC_RECORDER_WORLD_CLOCK", None)
     world = local_world_receipt_clock(context)
@@ -428,6 +432,7 @@ require_archive_path(sys.argv[2])
 import datetime
 import shutil
 import signal
+import struct
 import subprocess
 
 # Record fact evidence is subordinate to this recorder's session-manifest.
@@ -835,6 +840,8 @@ class RecordFacts:
                 return False
             self.state["coverage"]["droppedEvents"] = self.dropped
             document["recordFacts"] = copy.deepcopy(self.state)
+            if "topicCoverage" in self.state:
+                document["topicCoverage"] = copy.deepcopy(self.state["topicCoverage"])
             self.persisted = self.revision
             return True
 
@@ -846,6 +853,15 @@ class RecordFacts:
     def timebase(self):
         with self.lock:
             return self.state.get("timebase")
+
+    def record_topic_coverage(self, coverage):
+        with self.lock:
+            self.state["topicCoverage"] = coverage
+            self.revision += 1
+
+    def topic_coverage(self):
+        with self.lock:
+            return copy.deepcopy(self.state.get("topicCoverage"))
 
     def finish(self, document):
         # Stop accepting callbacks first; a blocked ROS master or file does not
@@ -934,27 +950,127 @@ if recording_profile == "camera_scientific":
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 64 * 1024 * 1024:
         raise SystemExit("trusted ROS bag scientificTotalLimitBytes is invalid")
     stop_limit_bytes = limit
+LIVE_DISK_GUARD_INTERVAL_SECONDS = 5.0
+SOFT_RESERVE_HEADROOM_BYTES = 512 * 1024 * 1024
+DEFAULT_NON_VIDEO_BUDGET_BYTES = 256 * 1024 * 1024
+SAFETY_CRITICAL_EXACT_TOPICS = frozenset((
+    "/clock",
+    "/command",
+    "/tro_dmpc_v2/planning_state",
+    "/tro_dmpc_v2/runtime",
+    "/formation/switch_pattern",
+    "/move_base_simple/goal",
+))
+SAFETY_CRITICAL_TOPIC_SUFFIXES = (
+    "/pose",
+    "/mavros/state",
+    "/mavros/extended_state",
+    "/mavros/vision_pose/pose",
+    "/mavros/imu/data",
+    "/mavros/battery",
+    "/mavros/local_position/odom",
+    "/mavros/local_position/pose",
+    "/mavros/local_position/velocity_local",
+    "/mavros/setpoint_raw/local",
+    "/alg/setpoint_raw/local",
+    "/alg/v2_stats",
+)
+
+
+def is_safety_critical_topic(topic):
+    return topic in SAFETY_CRITICAL_EXACT_TOPICS or any(
+        topic.endswith(suffix) for suffix in SAFETY_CRITICAL_TOPIC_SUFFIXES
+    )
+
+
+def build_startup_topic_coverage(selected_topics, published_topics, registered_topics, connected_topics, observed_at):
+    selected_sorted = sorted(set(selected_topics))
+    published_set = set(published_topics)
+    registered_set = set(registered_topics)
+    connected_set = set(connected_topics) if connected_topics is not None else set()
+    entries = {}
+    published_at_arm = []
+    connected_at_arm = []
+    unpublished_at_arm = []
+    safety_critical = []
+    missing_safety_at_arm = []
+    for topic in selected_sorted:
+        published = topic in published_set
+        subscribed = topic in registered_set
+        connected = topic in connected_set
+        critical = is_safety_critical_topic(topic)
+        if published:
+            published_at_arm.append(topic)
+            startup_status = "connected" if connected else "published_not_connected"
+            coverage_status = "connected_samples_unverified" if connected else "published_samples_unverified"
+        else:
+            unpublished_at_arm.append(topic)
+            startup_status = "unpublished"
+            coverage_status = "unpublished_at_arm"
+        if connected:
+            connected_at_arm.append(topic)
+        if critical:
+            safety_critical.append(topic)
+            if not published:
+                missing_safety_at_arm.append(topic)
+        entries[topic] = {
+            "selected": True,
+            "safetyCritical": critical,
+            "publishedAtArm": published,
+            "subscribedAtArm": subscribed,
+            "connectedAtArm": connected,
+            "startupStatus": startup_status,
+            "sampleCount": None,
+            "firstSampleTimeNs": None,
+            "coverageStatus": coverage_status,
+        }
+    return {
+        "schemaVersion": 1,
+        "evidence": "startup-graph-observed-not-samples",
+        "observedAt": observed_at,
+        "selectedTopics": selected_sorted,
+        "publishedAtArmTopics": published_at_arm,
+        "connectedAtArmTopics": connected_at_arm,
+        "unpublishedAtArmTopics": unpublished_at_arm,
+        "safetyCriticalTopics": safety_critical,
+        "missingSafetyCriticalAtArm": missing_safety_at_arm,
+        "missingSafetyCriticalTopics": list(missing_safety_at_arm),
+        "observedSampleTopics": None,
+        "zeroSampleTopics": None,
+        "unpublishedSelectedTopics": list(unpublished_at_arm),
+        "topics": entries,
+    }
+
+
 reserve_bytes = min_space_gib * 1024 * 1024 * 1024
-free_bytes = shutil.disk_usage(output_directory).free
+soft_reserve_bytes = reserve_bytes + SOFT_RESERVE_HEADROOM_BYTES
+def available_bytes(directory):
+    statfs = os.statvfs(directory)
+    return statfs.f_bavail * statfs.f_frsize
+
+free_bytes = manifest.pop("admissionFreeBytes", None)
+if free_bytes is None:
+    free_bytes = available_bytes(output_directory)
 if manifest.get("estimatedBytes") != expected_bytes:
     raise SystemExit("trusted ROS bag capacity estimate does not match the session manifest")
 if recording_profile != "camera_scientific" and expected_bytes > planned_capacity_bytes:
     raise SystemExit("ROS bag capacity preflight failed: planned split capacity is smaller than the estimated session")
-needed_bytes = min(expected_bytes, stop_limit_bytes)
+default_non_video_budget_bytes = min(DEFAULT_NON_VIDEO_BUDGET_BYTES, stop_limit_bytes) if expected_bytes == 0 else 0
+needed_bytes = min(expected_bytes if expected_bytes > 0 else default_non_video_budget_bytes, stop_limit_bytes)
 manifest_path = os.path.join(output_directory, "session-manifest.json")
 
 def utc_now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
-def write_manifest(document):
+def write_capture_json(path, document):
     encoded = (json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
-    temporary = manifest_path + ".part." + str(os.getpid())
+    temporary = path + ".part." + str(os.getpid())
     try:
         with open(temporary, "wb") as stream:
             stream.write(encoded)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, manifest_path)
+        os.replace(temporary, path)
     finally:
         try:
             os.unlink(temporary)
@@ -968,6 +1084,23 @@ def write_manifest(document):
 
 prefix_name = os.path.basename(output_prefix)
 native_pattern = re.compile(re.escape(prefix_name) + r"_(0|[1-9][0-9]*)\.bag$")
+
+last_capacity_notice = None
+
+def write_capacity_notice(document):
+    global last_capacity_notice
+    alert = document.get("capacityAlert")
+    if alert and alert.get("observedAt") != last_capacity_notice:
+        notice = {key: document.get(key) for key in ("sessionId", "runId", "recordingId", "targetId", "slotIds",
+                  "capacityAlertKind", "capacityStopReason", "capacityLimitReached", "capacityProbeError",
+                  "capacityThresholdBytes", "capacityFreeBytes", "capacityAlert")}
+        write_capture_json(os.path.join(output_directory, "recording-capacity.json"), notice)
+        last_capacity_notice = alert.get("observedAt")
+
+def write_manifest(document):
+    write_capacity_notice(document)
+    write_capture_json(manifest_path, document)
+
 
 def recorded_paths():
     # User-readable experiment names may contain glob metacharacters.
@@ -1037,13 +1170,456 @@ def inventory_partial_files(document):
         if stat.S_ISREG(info.st_mode):
             document["bagFiles"].append({"name": name, "state": "partial", "sizeBytes": info.st_size})
 
+MAX_INDEX_SCAN_RECORDS = 1000000
+MAX_CHUNK_INDEX_RECORDS = 4096
+MAX_INDEX_SCAN_BYTES = 16 * 1024 * 1024
+MAX_CAPACITY_EVENTS = 64
+
+
+def _monitor_disk_space(
+    output_dir,
+    soft_reserve,
+    state,
+    manifest_doc,
+    *,
+    phase="live",
+    host="",
+    rec_id="",
+    disk_usage_fn=None,
+    now_fn=None,
+    on_low_space=None,
+    facts_observer=None,
+    stop_on_low_space=True,
+):
+    """Probe output_dir free space via statvfs/disk_usage and record measured
+    low-space OR probe-error capacity events without ever swallowing OSError
+    or mislabeling probe failures as confirmed low space.
+    """
+    observed_at = (now_fn or utc_now)()
+    max_events = int(globals().get("MAX_CAPACITY_EVENTS", 64))
+    state["lastCheckedAt"] = observed_at
+    try:
+        free_val = int(disk_usage_fn(output_dir).free) if disk_usage_fn is not None else available_bytes(output_dir)
+    except OSError as exc:
+        err_msg = "%s: %s" % (type(exc).__name__, exc)
+        state["consecutiveProbeFailures"] = int(state.get("consecutiveProbeFailures", 0)) + 1
+        state["totalProbeFailures"] = int(state.get("totalProbeFailures", 0)) + 1
+        state["probeError"] = err_msg
+        state["probeStatus"] = "probe_error"
+        if state.get("alertKind") != "low_space":
+            state["alertKind"] = "probe_error"
+        event = {
+            "kind": "recording.capacity_alert",
+            "capacityAlertKind": "probe_error",
+            "severity": "warning",
+            "phase": phase,
+            "host": host,
+            "path": output_dir,
+            "freeBytes": None,
+            "thresholdBytes": soft_reserve,
+            "recordingStopped": False,
+            "flightControlAffected": False,
+            "reason": "disk_probe_error",
+            "status": "probe_error",
+            "capacityProbeError": err_msg,
+            "consecutiveProbeFailures": state["consecutiveProbeFailures"],
+            "totalProbeFailures": state["totalProbeFailures"],
+            "recordingId": rec_id,
+            "observedAt": observed_at,
+        }
+        events = manifest_doc.setdefault("capacityEvents", [])
+        if len(events) < max_events:
+            events.append(event)
+        manifest_doc["capacityAlertKind"] = state["alertKind"]
+        manifest_doc["capacityProbeStatus"] = "probe_error"
+        manifest_doc["capacityProbeError"] = err_msg
+        manifest_doc["capacityProbeConsecutiveFailures"] = state["consecutiveProbeFailures"]
+        manifest_doc["capacityProbeTotalFailures"] = state["totalProbeFailures"]
+        manifest_doc["capacityProbeLastErrorAt"] = observed_at
+        if state.get("alertKind") != "low_space":
+            state["latestAlert"] = event
+            manifest_doc["capacityAlert"] = event
+        if facts_observer is not None:
+            facts_observer.append({
+                "kind": "capacity-alert",
+                "source": "disk-guard",
+                "evidence": "statvfs-error",
+                "observedAt": facts_observer.clock(),
+                "alert": event,
+            })
+        return True, event
+
+    state["observedFreeBytes"] = free_val
+    state["consecutiveProbeFailures"] = 0
+    state["probeError"] = None
+    if free_val <= soft_reserve:
+        state["limitReached"] = True
+        state["stopReason"] = "low_free_space"
+        state["alertKind"] = "low_space"
+        state["probeStatus"] = "low_space"
+        event = {
+            "kind": "recording.capacity_alert",
+            "capacityAlertKind": "low_space",
+            "event": "low_space_stopped",
+            "severity": "critical",
+            "phase": phase,
+            "host": host,
+            "path": output_dir,
+            "freeBytes": free_val,
+            "thresholdBytes": soft_reserve,
+            "recordingStopped": bool(stop_on_low_space),
+            "flightControlAffected": False,
+            "reason": "low_free_space",
+            "status": "low_space",
+            "consecutiveProbeFailures": 0,
+            "totalProbeFailures": int(state.get("totalProbeFailures", 0)),
+            "recordingId": rec_id,
+            "observedAt": observed_at,
+        }
+        state["latestAlert"] = event
+        events = manifest_doc.setdefault("capacityEvents", [])
+        if len(events) < max_events:
+            events.append(event)
+        manifest_doc["capacityLimitReached"] = True
+        manifest_doc["capacityStopReason"] = "low_free_space"
+        manifest_doc["capacityAlertKind"] = "low_space"
+        manifest_doc["capacityProbeStatus"] = "low_space"
+        manifest_doc["capacityProbeConsecutiveFailures"] = 0
+        manifest_doc["capacityProbeTotalFailures"] = int(state.get("totalProbeFailures", 0))
+        manifest_doc.pop("capacityProbeError", None)
+        manifest_doc["capacityFreeBytes"] = free_val
+        manifest_doc["capacityThresholdBytes"] = soft_reserve
+        manifest_doc["capacityObservedFreeBytes"] = free_val
+        manifest_doc["capacitySoftReserveBytes"] = soft_reserve
+        manifest_doc["capacityGuardTriggeredAt"] = observed_at
+        manifest_doc["capacityAlert"] = event
+        if facts_observer is not None:
+            facts_observer.append({
+                "kind": "capacity-alert",
+                "source": "disk-guard",
+                "evidence": "statvfs-observed",
+                "observedAt": facts_observer.clock(),
+                "alert": event,
+            })
+        if stop_on_low_space and on_low_space is not None:
+            on_low_space(event)
+        return True, event
+
+    changed = False
+    if state.get("probeStatus") == "probe_error":
+        state["probeStatus"] = "ok"
+        manifest_doc["capacityProbeStatus"] = "ok"
+        manifest_doc["capacityProbeConsecutiveFailures"] = 0
+        manifest_doc.pop("capacityProbeError", None)
+        changed = True
+    return changed, None
+
+
+def _parse_bag_header_fields(raw):
+    fields = {}
+    offset = 0
+    total = len(raw)
+    while offset < total:
+        if offset + 4 > total:
+            return None
+        field_len = struct.unpack_from("<I", raw, offset)[0]
+        offset += 4
+        if offset + field_len > total:
+            return None
+        entry = raw[offset:offset + field_len]
+        offset += field_len
+        sep = entry.find(b"=")
+        if sep <= 0:
+            return None
+        fields[entry[:sep]] = entry[sep + 1:]
+    return fields
+
+
+def _read_bag_record_header(stream, file_size):
+    raw_len = stream.read(4)
+    if not raw_len:
+        return None
+    if len(raw_len) != 4:
+        raise ValueError("truncated bag header length")
+    header_len = struct.unpack("<I", raw_len)[0]
+    if header_len > 16 * 1024 * 1024 or stream.tell() + header_len + 4 > file_size:
+        raise ValueError("invalid bag header length")
+    header_bytes = stream.read(header_len)
+    if len(header_bytes) != header_len:
+        raise ValueError("truncated bag header")
+    fields = _parse_bag_header_fields(header_bytes)
+    if fields is None:
+        raise ValueError("malformed bag header")
+    raw_data_len = stream.read(4)
+    if len(raw_data_len) != 4:
+        raise ValueError("truncated bag data length")
+    data_len = struct.unpack("<I", raw_data_len)[0]
+    data_pos = stream.tell()
+    if data_pos + data_len > file_size:
+        raise ValueError("truncated bag record payload")
+    return fields, data_pos, data_len
+
+
+def inspect_bag_index(
+    stream,
+    *,
+    max_records=None,
+    max_chunk_index_records=None,
+    max_scan_bytes=None,
+):
+    """Inspect a closed ROS1 Bag v2.0 index without decompressing payloads.
+
+    Rejects truncated or EOF-only indexes, bounds total retained/scanned index
+    bytes via MAX_INDEX_SCAN_BYTES, tracks scan completeness explicitly
+    (indexScanComplete / indexScanTruncatedReason), and never substitutes a
+    chunk start time for an unknown topic timestamp.
+    """
+    try:
+        record_limit = int(
+            globals().get("MAX_INDEX_SCAN_RECORDS", 1000000) if max_records is None else max_records
+        )
+        chunk_idx_limit = int(
+            globals().get("MAX_CHUNK_INDEX_RECORDS", 4096)
+            if max_chunk_index_records is None else max_chunk_index_records
+        )
+        byte_budget = int(
+            globals().get("MAX_INDEX_SCAN_BYTES", 16 * 1024 * 1024)
+            if max_scan_bytes is None else max_scan_bytes
+        )
+        if record_limit <= 0 or chunk_idx_limit <= 0 or byte_budget <= 0:
+            raise ValueError("invalid index scan bounds")
+
+        file_size = os.fstat(stream.fileno()).st_size
+        stream.seek(0)
+        magic = stream.read(13)
+        if magic != b"#ROSBAG V2.0\n":
+            return None
+        header_rec = _read_bag_record_header(stream, file_size)
+        if header_rec is None:
+            return None
+        bag_fields, header_data_pos, header_data_len = header_rec
+        if bag_fields.get(b"op") != b"\x03":
+            return None
+        index_pos_raw = bag_fields.get(b"index_pos")
+        conn_count_raw = bag_fields.get(b"conn_count")
+        chunk_count_raw = bag_fields.get(b"chunk_count")
+        if (index_pos_raw is None or len(index_pos_raw) != 8
+                or conn_count_raw is None or len(conn_count_raw) != 4
+                or chunk_count_raw is None or len(chunk_count_raw) != 4):
+            return None
+        index_pos = struct.unpack("<Q", index_pos_raw)[0]
+        expected_conn_count = struct.unpack("<I", conn_count_raw)[0]
+        expected_chunk_count = struct.unpack("<I", chunk_count_raw)[0]
+        header_end = header_data_pos + header_data_len
+        # Reject unindexed bags (index_pos == 0), overlapping headers, and any
+        # index pointing at or beyond EOF.
+        if index_pos < header_end or index_pos >= file_size:
+            return None
+        stream.seek(index_pos)
+
+        connections = {}
+        topic_counts = {}
+        first_chunk_for_conn = {}
+        exact_first_ns_by_conn = {}
+        clock_sample = False
+        retained_bytes = 0
+        index_scan_complete = True
+        index_scan_truncated_reason = None
+        conn_records_seen = 0
+        chunk_info_records_seen = 0
+
+        def read_budgeted(data_len):
+            nonlocal retained_bytes, index_scan_complete, index_scan_truncated_reason
+            if retained_bytes + data_len > byte_budget:
+                index_scan_complete = False
+                index_scan_truncated_reason = "index_byte_budget_exceeded"
+                return None
+            retained_bytes += data_len
+            data = stream.read(data_len)
+            if len(data) != data_len:
+                raise ValueError("truncated bag record payload")
+            return data
+
+        def handle_connection(fields, data):
+            conn_raw = fields.get(b"conn")
+            topic_raw = fields.get(b"topic")
+            if conn_raw is None or len(conn_raw) != 4 or topic_raw is None:
+                raise ValueError("malformed connection record")
+            cid = struct.unpack("<I", conn_raw)[0]
+            topic = topic_raw.decode("utf-8", errors="replace")
+            conn_fields = _parse_bag_header_fields(data)
+            if conn_fields is None:
+                raise ValueError("malformed connection header payload")
+            datatype = (conn_fields.get(b"type") or b"").decode("utf-8", errors="replace")
+            connections[cid] = (topic, datatype)
+
+        def handle_index_data(fields, data):
+            conn_raw = fields.get(b"conn")
+            count_raw = fields.get(b"count")
+            ver_raw = fields.get(b"ver")
+            if (conn_raw is None or len(conn_raw) != 4 or count_raw is None
+                    or len(count_raw) != 4 or ver_raw != struct.pack("<I", 1)):
+                raise ValueError("malformed index_data record")
+            cid = struct.unpack("<I", conn_raw)[0]
+            count = struct.unpack("<I", count_raw)[0]
+            if len(data) < count * 12:
+                raise ValueError("truncated index_data record payload")
+            if count == 0:
+                return
+            earliest = None
+            for idx in range(count):
+                sec, nsec = struct.unpack_from("<II", data, idx * 12)
+                stamp_ns = sec * 1000000000 + nsec
+                if earliest is None or stamp_ns < earliest:
+                    earliest = stamp_ns
+            if earliest is not None:
+                prev = exact_first_ns_by_conn.get(cid)
+                if prev is None or earliest < prev:
+                    exact_first_ns_by_conn[cid] = earliest
+
+        def handle_chunk_info(fields, data):
+            ver_raw = fields.get(b"ver")
+            chunk_pos_raw = fields.get(b"chunk_pos")
+            start_raw = fields.get(b"start_time")
+            count_raw = fields.get(b"count")
+            if (ver_raw != struct.pack("<I", 1) or chunk_pos_raw is None or len(chunk_pos_raw) != 8
+                    or start_raw is None or len(start_raw) != 8 or count_raw is None or len(count_raw) != 4):
+                raise ValueError("malformed chunk_info record")
+            chunk_pos = struct.unpack("<Q", chunk_pos_raw)[0]
+            if chunk_pos < header_end or chunk_pos >= file_size:
+                raise ValueError("chunk_pos out of file bounds")
+            sec, nsec = struct.unpack("<II", start_raw)
+            start_ns = sec * 1000000000 + nsec
+            pair_count = struct.unpack("<I", count_raw)[0]
+            if len(data) < pair_count * 8:
+                raise ValueError("truncated chunk_info record payload")
+            for idx in range(pair_count):
+                cid, msg_count = struct.unpack_from("<II", data, idx * 8)
+                if msg_count <= 0:
+                    continue
+                prev = first_chunk_for_conn.get(cid)
+                if prev is None or start_ns < prev[0]:
+                    first_chunk_for_conn[cid] = (start_ns, chunk_pos)
+                topic_info = connections.get(cid)
+                if topic_info is not None:
+                    topic, _dtype = topic_info
+                    topic_counts[topic] = topic_counts.get(topic, 0) + msg_count
+
+        pending_chunk_infos = []
+        records_read = 0
+        while stream.tell() < file_size:
+            if records_read >= record_limit:
+                index_scan_complete = False
+                index_scan_truncated_reason = "index_record_limit_exceeded"
+                break
+            records_read += 1
+            rec = _read_bag_record_header(stream, file_size)
+            if rec is None:
+                break
+            fields, data_pos, data_len = rec
+            op = fields.get(b"op")
+            if op == b"\x07":
+                payload = read_budgeted(data_len)
+                if payload is None:
+                    break
+                conn_records_seen += 1
+                handle_connection(fields, payload)
+            elif op == b"\x06":
+                payload = read_budgeted(data_len)
+                if payload is None:
+                    break
+                chunk_info_records_seen += 1
+                pending_chunk_infos.append((
+                    {k: fields.get(k) for k in (b"ver", b"chunk_pos", b"start_time", b"count")},
+                    payload,
+                ))
+            elif op == b"\x04":
+                payload = read_budgeted(data_len)
+                if payload is None:
+                    break
+                handle_index_data(fields, payload)
+            else:
+                stream.seek(data_pos + data_len)
+
+        # If the scan reached EOF without hitting limits/budgets, verify the
+        # trailing index actually contained all declared connections and chunks.
+        if index_scan_complete and (
+            conn_records_seen < expected_conn_count or chunk_info_records_seen < expected_chunk_count
+        ):
+            return None
+
+        for fields, data in pending_chunk_infos:
+            handle_chunk_info(fields, data)
+
+        # Resolve exact per-topic first-sample timestamps from Index Data (op=0x04)
+        # immediately following each unique earliest chunk. Never substitute a
+        # chunk start time when exact per-message index timestamps are unavailable.
+        if index_scan_complete:
+            unique_chunk_positions = sorted({pos for _start_ns, pos in first_chunk_for_conn.values()})
+            for chunk_pos in unique_chunk_positions:
+                stream.seek(chunk_pos)
+                chunk_rec = _read_bag_record_header(stream, file_size)
+                if chunk_rec is None:
+                    raise ValueError("truncated chunk record at EOF")
+                c_fields, c_data_pos, c_data_len = chunk_rec
+                if c_fields.get(b"op") != b"\x05":
+                    raise ValueError("chunk_pos does not point to chunk record")
+                stream.seek(c_data_pos + c_data_len)
+                scanned = 0
+                while stream.tell() < file_size:
+                    if scanned >= chunk_idx_limit:
+                        peek_pos = stream.tell()
+                        next_rec = _read_bag_record_header(stream, file_size)
+                        if next_rec is not None and next_rec[0].get(b"op") == b"\x04":
+                            index_scan_complete = False
+                            index_scan_truncated_reason = "chunk_index_record_limit_exceeded"
+                        stream.seek(peek_pos)
+                        break
+                    idx_rec = _read_bag_record_header(stream, file_size)
+                    if idx_rec is None:
+                        break
+                    i_fields, i_data_pos, i_data_len = idx_rec
+                    if i_fields.get(b"op") != b"\x04":
+                        break
+                    scanned += 1
+                    payload = read_budgeted(i_data_len)
+                    if payload is None:
+                        break
+                    handle_index_data(i_fields, payload)
+                if not index_scan_complete:
+                    break
+
+        first_sample_ns = {}
+        for cid, (topic, datatype) in connections.items():
+            if topic == "/clock" and datatype == "rosgraph_msgs/Clock" and cid in first_chunk_for_conn:
+                clock_sample = True
+            if index_scan_complete:
+                exact_ns = exact_first_ns_by_conn.get(cid)
+                if exact_ns is not None:
+                    prev = first_sample_ns.get(topic)
+                    if prev is None or exact_ns < prev:
+                        first_sample_ns[topic] = exact_ns
+
+        return {
+            "topicCounts": topic_counts,
+            "topicFirstSampleNs": {topic: str(ns) for topic, ns in first_sample_ns.items()} if index_scan_complete else {},
+            "clockSampleObserved": True if clock_sample else (False if index_scan_complete else None),
+            "indexScanComplete": index_scan_complete,
+            "indexScanTruncatedReason": index_scan_truncated_reason,
+            "indexScanBytesRead": retained_bytes,
+        }
+    except (OSError, ValueError, struct.error):
+        return None
+
+
 def clock_sample_in_index(stream):
     # Bag v2 stores connection IDs and counts in chunk summaries. No message
     # payload or per-message index is needed for this finite observation.
     try:
         import rosbag
     except ImportError:
-        return None
+        summary = inspect_bag_index(stream)
+        return None if summary is None else summary["clockSampleObserved"]
     try:
         stream.seek(0)
         with os.fdopen(os.dup(stream.fileno()), "rb") as view, rosbag.Bag(view, "r", skip_index=True) as bag:
@@ -1070,7 +1646,10 @@ def publish_parts(document):
                 "mtimeNs": info.st_mtime_ns, "ctimeNs": info.st_ctime_ns}
     timebase = (document.get("recordFacts") or {}).get("timebase")
     inspect_clock = timebase is not None and timebase["clockCaptureSelected"]
+    bag_inspector = globals().get("inspect_bag_index")
+    inspect_topics = bag_inspector is not None and bool(document.get("topics"))
     clock_samples = []
+    part_topic_summaries = []
     for entry in document.get("bagFiles") or []:
         if entry.get("state") != "finalized":
             continue
@@ -1089,6 +1668,7 @@ def publish_parts(document):
                 raise RuntimeError("issued bag content changed after publication")
             pinned = cached["sha256"]
             clock_sample = cached.get("clockSampleObserved")
+            topic_summary = cached.get("topicIndexSummary")
         else:
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
             with os.fdopen(descriptor, "rb") as stream:
@@ -1097,16 +1677,27 @@ def publish_parts(document):
                 digest = hashlib.sha256()
                 for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                     digest.update(chunk)
-                clock_sample = clock_sample_in_index(stream) if inspect_clock else None
+                topic_summary = bag_inspector(stream) if inspect_topics else None
+                if inspect_clock:
+                    if topic_summary is not None:
+                        clock_sample = topic_summary["clockSampleObserved"]
+                    else:
+                        clock_sample = clock_sample_in_index(stream)
+                else:
+                    clock_sample = None
                 if identity(os.fstat(stream.fileno())) != observed:
                     raise RuntimeError("issued bag changed during hashing")
             pinned = digest.hexdigest()
             cached = {"sha256": pinned, "contentIdentity": observed}
             if inspect_clock:
                 cached["clockSampleObserved"] = clock_sample
+            if inspect_topics:
+                cached["topicIndexSummary"] = topic_summary
             document.setdefault("partContentReceipts", {})[name] = cached
         if inspect_clock:
             clock_samples.append(clock_sample)
+        if inspect_topics:
+            part_topic_summaries.append(topic_summary)
         parts.append({"slotId": slot_id, "targetId": document["targetId"], "sourcePath": path,
                       "sha256": pinned, "size": info.st_size})
     document["parts"] = parts
@@ -1116,6 +1707,106 @@ def publish_parts(document):
         timebase["clockSampleObserved"] = False
     if clock_samples and timebase["clockSampleObserved"] is not None:
         timebase["clockSampleEvidence"] = "finalized-bag-index"
+    if inspect_topics and part_topic_summaries and all(item is not None for item in part_topic_summaries):
+        all_scans_complete = all(item.get("indexScanComplete", True) for item in part_topic_summaries)
+        truncation_reasons = sorted({
+            item["indexScanTruncatedReason"]
+            for item in part_topic_summaries
+            if not item.get("indexScanComplete", True) and item.get("indexScanTruncatedReason")
+        })
+        merged_counts = {}
+        merged_first_ns = {}
+        for item in part_topic_summaries:
+            for topic, count in (item.get("topicCounts") or {}).items():
+                merged_counts[topic] = merged_counts.get(topic, 0) + int(count)
+            if all_scans_complete:
+                for topic, ns_text in (item.get("topicFirstSampleNs") or {}).items():
+                    ns_val = int(ns_text)
+                    prev = merged_first_ns.get(topic)
+                    if prev is None or ns_val < prev:
+                        merged_first_ns[topic] = ns_val
+        selected_sorted = sorted(set(document.get("topics") or []))
+        existing_coverage = document.get("topicCoverage")
+        if not isinstance(existing_coverage, dict):
+            existing_coverage = (document.get("recordFacts") or {}).get("topicCoverage")
+        coverage = copy.deepcopy(existing_coverage) if isinstance(existing_coverage, dict) else {
+            "schemaVersion": 1,
+            "selectedTopics": selected_sorted,
+            "publishedAtArmTopics": [],
+            "connectedAtArmTopics": [],
+            "unpublishedAtArmTopics": [],
+            "safetyCriticalTopics": [],
+            "missingSafetyCriticalAtArm": [],
+            "topics": {},
+        }
+        prior_topics = coverage.get("topics") or {}
+        critical_fn = globals().get("is_safety_critical_topic")
+        updated_topics = {}
+        observed_topics = []
+        zero_sample_topics = [] if all_scans_complete else None
+        unpublished_selected = [] if all_scans_complete else None
+        safety_critical = []
+        missing_safety = [] if all_scans_complete else None
+        for topic in selected_sorted:
+            prior = dict(prior_topics.get(topic) or {})
+            critical = bool(prior.get("safetyCritical")) if "safetyCritical" in prior else (
+                critical_fn(topic) if critical_fn is not None else False
+            )
+            published_at_arm = prior.get("publishedAtArm")
+            observed_count = merged_counts.get(topic, 0)
+            if critical:
+                safety_critical.append(topic)
+            if all_scans_complete:
+                sample_count = observed_count
+                first_ns = str(merged_first_ns[topic]) if sample_count > 0 and topic in merged_first_ns else None
+                if sample_count > 0:
+                    observed_topics.append(topic)
+                    coverage_status = "observed"
+                else:
+                    zero_sample_topics.append(topic)
+                    if published_at_arm is False:
+                        unpublished_selected.append(topic)
+                        coverage_status = "selected_but_unpublished"
+                    else:
+                        coverage_status = "zero_samples"
+                if critical and sample_count == 0:
+                    missing_safety.append(topic)
+                prior.pop("partialObservedSampleCount", None)
+            else:
+                # Never fabricate measured sampleCount=0 or timestamps when the
+                # index scan was truncated by a scan limit or byte budget.
+                sample_count = None
+                first_ns = None
+                coverage_status = "incomplete"
+                if observed_count > 0:
+                    observed_topics.append(topic)
+                    prior["partialObservedSampleCount"] = observed_count
+                else:
+                    prior.pop("partialObservedSampleCount", None)
+            prior.update({
+                "selected": True,
+                "safetyCritical": critical,
+                "sampleCount": sample_count,
+                "firstSampleTimeNs": first_ns,
+                "coverageStatus": coverage_status,
+            })
+            updated_topics[topic] = prior
+        coverage.update({
+            "schemaVersion": 1,
+            "evidence": "finalized-bag-index" if all_scans_complete else "finalized-bag-index-incomplete",
+            "indexScanComplete": all_scans_complete,
+            "indexScanTruncatedReason": "; ".join(truncation_reasons) if truncation_reasons else None,
+            "selectedTopics": selected_sorted,
+            "safetyCriticalTopics": safety_critical,
+            "observedSampleTopics": observed_topics,
+            "zeroSampleTopics": zero_sample_topics,
+            "unpublishedSelectedTopics": unpublished_selected,
+            "missingSafetyCriticalTopics": missing_safety,
+            "topics": updated_topics,
+        })
+        document["topicCoverage"] = coverage
+        if isinstance(document.get("recordFacts"), dict):
+            document["recordFacts"]["topicCoverage"] = copy.deepcopy(coverage)
 
 def finalize_archive_files(document):
     def issued_bag_name(index, count):
@@ -1214,8 +1905,12 @@ if naming_version == 1:
         raise SystemExit("ROS bag record has already started; existing bytes are retained")
     if recorded_paths():
         raise SystemExit("ROS bag record already contains files; existing bytes are retained")
-if free_bytes <= reserve_bytes or needed_bytes > free_bytes - reserve_bytes:
-    raise SystemExit("ROS bag capacity preflight failed: insufficient free space after the configured reserve")
+if free_bytes <= soft_reserve_bytes or needed_bytes > free_bytes - soft_reserve_bytes:
+    raise SystemExit(
+        "ROS bag capacity preflight failed: insufficient free space after the configured reserve "
+        "(freeBytes=%d softReserveBytes=%d requiredBudgetBytes=%d)"
+        % (free_bytes, soft_reserve_bytes, needed_bytes)
+    )
 
 import xmlrpc.client
 from xml.parsers.expat import ExpatError
@@ -1266,6 +1961,10 @@ manifest["status"] = "recording"
 manifest["capacityPreflight"] = {
     "freeBytes": free_bytes,
     "minimumReserveBytes": reserve_bytes,
+    "softReserveBytes": soft_reserve_bytes,
+    "softReserveHeadroomBytes": SOFT_RESERVE_HEADROOM_BYTES,
+    "defaultNonVideoBudgetBytes": default_non_video_budget_bytes,
+    "effectiveRequiredBytes": needed_bytes,
     "plannedCapacityBytes": planned_capacity_bytes,
     "estimatedBytes": expected_bytes,
     "splitPolicy": "preserve-all",
@@ -1299,7 +1998,18 @@ else:
 child = None
 forwarded_signal = None
 signal_delivered = False
-capacity_limit_reached = False
+capacity_state = {
+    "limitReached": False,
+    "stopReason": None,
+    "alertKind": None,
+    "probeStatus": "ok",
+    "probeError": None,
+    "consecutiveProbeFailures": 0,
+    "totalProbeFailures": 0,
+    "observedFreeBytes": free_bytes,
+    "lastCheckedAt": None,
+    "latestAlert": None,
+}
 # The process-tree owner (the Run engine) is the single shutdown budget owner:
 # it signals this group and escalates to SIGKILL at its own grace. This adapter
 # forwards the signal to its native recorder child and waits for that child, so
@@ -1421,7 +2131,17 @@ def arm_recorder(master_uri, deadline):
                                     if (explicit_topics.union(expected).issubset(registered)
                                             and expected.issubset(connected or ())):
                                         if active():
-                                            facts.record_timebase(observe_timebase(master, publishers, registered, connected))
+                                            timebase = observe_timebase(master, publishers, registered, connected)
+                                            published_names = {topic for topic, nodes in publishers if nodes}
+                                            coverage = build_startup_topic_coverage(
+                                                selected,
+                                                published_names,
+                                                registered,
+                                                connected,
+                                                timebase["observedAt"],
+                                            )
+                                            facts.record_timebase(timebase)
+                                            facts.record_topic_coverage(coverage)
                                             if active():
                                                 recorder_armed.set()
                                         break
@@ -1451,14 +2171,28 @@ def start_recorder_service():
             recorder_ready.wait(min(wait_ms / 1000.0, call.remaining()))
         call.check_cancelled()
         timebase = facts.timebase()
+        topic_coverage = facts.topic_coverage()
+        cap_snapshot = dict(capacity_state)
+        latest_alert = cap_snapshot["latestAlert"]
         return {"service": service_ref.service, "api_version": service_ref.api_version,
                 "instance_id": service_ref.instance_id,
                 "ready": child is not None and child.poll() is None and forwarded_signal is None and recorder_armed.is_set(),
-                "facts": {"path": output_prefix + ".bag", "recordingId": recording_id, "manifestPath": manifest_path, "parts": manifest.get("parts", []),
+                "facts": {"capacityStopSignal": True, "slotIds": manifest.get("slotIds", []), "path": output_prefix + ".bag", "recordingId": recording_id, "manifestPath": manifest_path, "parts": manifest.get("parts", []),
                           "figuresDirectory": os.path.join(os.path.dirname(output_directory), "Results", "Figures"),
                           "startedAt": manifest["recordingStartedAt"],
                           "timeSource": manifest["recordingStartedAtEvidence"],
-                          **({"timebase": timebase} if timebase is not None else {})}}
+                          "capacityLimitReached": cap_snapshot["limitReached"],
+                          "capacityThresholdBytes": soft_reserve_bytes,
+                          "capacityProbeStatus": cap_snapshot["probeStatus"],
+                          "capacityProbeConsecutiveFailures": cap_snapshot["consecutiveProbeFailures"],
+                          **({"capacityStopReason": cap_snapshot["stopReason"]} if cap_snapshot["stopReason"] is not None else {}),
+                          **({"capacityAlertKind": cap_snapshot["alertKind"]} if cap_snapshot["alertKind"] is not None else {}),
+                          **({"capacityProbeError": cap_snapshot["probeError"]} if cap_snapshot["probeError"] is not None else {}),
+                          **({"capacityAlert": copy.deepcopy(latest_alert)} if latest_alert is not None else {}),
+                          **({"capacityFreeBytes": cap_snapshot["observedFreeBytes"]} if cap_snapshot["observedFreeBytes"] is not None else {}),
+                          **({"observedFreeBytes": cap_snapshot["observedFreeBytes"]} if cap_snapshot["observedFreeBytes"] is not None else {}),
+                          **({"timebase": timebase} if timebase is not None else {}),
+                          **({"topicCoverage": topic_coverage} if topic_coverage is not None else {})}}
     rpc_host = Host(service_ref.endpoint.address, {("GET", "/v1/describe"): describe},
                     runtime=rpc_runtime, instance_id=service_ref.instance_id,
                     discovery_routes=("/v1/describe",)).start()
@@ -1472,6 +2206,7 @@ try:
     if forwarded_signal is not None and not signal_delivered and child.poll() is None:
         child.send_signal(forwarded_signal)
         signal_delivered = True
+    next_disk_check = time.monotonic() + LIVE_DISK_GUARD_INTERVAL_SECONDS
     while True:
         changed = facts.snapshot(manifest)
         if forwarded_signal is not None and "stopRequestedAt" not in manifest:
@@ -1484,14 +2219,57 @@ try:
             manifest["firstBagObservedAt"] = facts.clock()
             arm_wake.set()
             changed = True
-        if changed:
-            write_manifest(manifest)
         if child.poll() is not None:
+            if changed:
+                write_manifest(manifest)
             exit_code = child.returncode
             break
         if not signal_delivered and recorded_bytes() >= stop_limit_bytes:
+            capacity_state["limitReached"] = True
+            capacity_state["stopReason"] = "stop_limit_bytes"
+            manifest["capacityLimitReached"] = True
+            manifest["capacityStopReason"] = capacity_state["stopReason"]
             forward(signal.SIGTERM, None)
-            capacity_limit_reached = True
+            if "stopRequestedAt" not in manifest:
+                manifest["stopRequestedAt"] = utc_now()
+                manifest["stopRequestSignal"] = forwarded_signal
+                arm_wake.set()
+            changed = True
+        now = time.monotonic()
+        if not signal_delivered and now >= next_disk_check:
+            next_disk_check = now + LIVE_DISK_GUARD_INTERVAL_SECONDS
+            def _stop_recorder_for_low_space(_event):
+                # Stop ONLY the native rosbag recorder child gracefully so it
+                # closes and renames readable bag volumes; flight control is never signaled.
+                try:
+                    write_capacity_notice(manifest)
+                except OSError as exc:
+                    print("recorder capacity notice could not be stored (%s)" % type(exc).__name__, file=sys.stderr, flush=True)
+                forward(signal.SIGINT, None)
+                if "stopRequestedAt" not in manifest:
+                    manifest["stopRequestedAt"] = utc_now()
+                    manifest["stopRequestSignal"] = forwarded_signal
+                    arm_wake.set()
+            probe_changed, _probe_event = _monitor_disk_space(
+                output_directory,
+                soft_reserve_bytes,
+                capacity_state,
+                manifest,
+                phase="live",
+                host=manifest["targetId"],
+                rec_id=recording_id or "",
+                on_low_space=_stop_recorder_for_low_space,
+                facts_observer=facts,
+            )
+            if probe_changed:
+                changed = True
+        if changed:
+            write_manifest(manifest)
+            if capacity_state["stopReason"] == "low_free_space" and not capacity_state.get("stopSignalled"):
+                # The signal is only a wake-up. Core verifies the scoped producer
+                # manifest for the actual capacity and the occurrence timestamp.
+                print("XGC_RECORDING_LOW_SPACE_STOPPED", flush=True)
+                capacity_state["stopSignalled"] = True
         try:
             exit_code = child.wait(timeout=0.25)
             break
@@ -1523,14 +2301,62 @@ finally:
         inventory_partial_files(manifest)
         write_manifest(manifest)
         raise RuntimeError("native recorder did not exit; files retained")
+    child_succeeded = exit_code == 0
+    terminal_free_bytes = None
+    try:
+        terminal_free_bytes = available_bytes(output_directory)
+    except OSError as terminal_probe_exc:
+        _monitor_disk_space(
+            output_directory,
+            soft_reserve_bytes,
+            capacity_state,
+            manifest,
+            phase="terminal",
+            host=manifest["targetId"],
+            rec_id=recording_id or "",
+            disk_usage_fn=lambda _p, e=terminal_probe_exc: (_ for _ in ()).throw(e),
+            stop_on_low_space=False,
+        )
+    if terminal_free_bytes is not None:
+        if capacity_state["stopReason"] != "low_free_space":
+            capacity_state["observedFreeBytes"] = terminal_free_bytes
+        if not child_succeeded and not capacity_state["limitReached"] and terminal_free_bytes <= soft_reserve_bytes:
+            _monitor_disk_space(
+                output_directory,
+                soft_reserve_bytes,
+                capacity_state,
+                manifest,
+                phase="terminal",
+                host=manifest["targetId"],
+                rec_id=recording_id or "",
+                disk_usage_fn=lambda _p, f=terminal_free_bytes: type("_Usage", (), {"free": f})(),
+                stop_on_low_space=True,
+            )
     manifest["recordingEndedAt"] = utc_now()
     manifest["recorderExitCode"] = exit_code
     manifest["terminationSignal"] = forwarded_signal
-    manifest["capacityLimitReached"] = capacity_limit_reached
+    manifest["capacityLimitReached"] = capacity_state["limitReached"]
+    manifest["capacityProbeStatus"] = capacity_state["probeStatus"]
+    manifest["capacityProbeConsecutiveFailures"] = capacity_state["consecutiveProbeFailures"]
+    manifest["capacityProbeTotalFailures"] = capacity_state["totalProbeFailures"]
+    if capacity_state["stopReason"] is not None:
+        manifest["capacityStopReason"] = capacity_state["stopReason"]
+    if capacity_state["alertKind"] is not None:
+        manifest["capacityAlertKind"] = capacity_state["alertKind"]
+    if capacity_state["probeError"] is not None:
+        manifest["capacityProbeError"] = capacity_state["probeError"]
+    if capacity_state["latestAlert"] is not None:
+        manifest["capacityAlert"] = capacity_state["latestAlert"]
+    if capacity_state["observedFreeBytes"] is not None:
+        manifest["capacityFreeBytes"] = capacity_state["observedFreeBytes"]
+        manifest["capacityObservedFreeBytes"] = capacity_state["observedFreeBytes"]
+    if terminal_free_bytes is not None:
+        manifest["terminalFreeBytes"] = terminal_free_bytes
+    manifest["capacityThresholdBytes"] = soft_reserve_bytes
+    manifest["capacitySoftReserveBytes"] = soft_reserve_bytes
     # A requested stop is an intent, not artifact evidence. Only a clean child
     # exit can report stopped/completed; a signal-killed or nonzero child is a
     # failed capture even though the signal was delivered.
-    child_succeeded = exit_code == 0
     manifest["status"] = ("stopped" if forwarded_signal is not None else "completed") if child_succeeded else "failed"
     if naming_version == 1:
         finalize_archive_files(manifest)

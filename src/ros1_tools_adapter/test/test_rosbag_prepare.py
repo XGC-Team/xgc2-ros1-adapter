@@ -241,7 +241,9 @@ class PreparationTests(unittest.TestCase):
         self.assertTrue(arguments)
         input_call = check_output.call_args
         payload = json.loads(input_call.kwargs["input"])
-        self.assertEqual(set(payload), {"session", "run", "kind"})
+        self.assertEqual(set(payload), {"session", "run", "kind", "capacity"})
+        self.assertGreater(payload["capacity"]["reserveBytes"], 0)
+        self.assertGreater(payload["capacity"]["estimatedBytes"], 0)
         self.assertEqual(set(payload["session"]),
                          {"experimentResourceId", "experimentName", "runMode"})
         self.assertEqual(payload["run"], {"id": "run-a"})

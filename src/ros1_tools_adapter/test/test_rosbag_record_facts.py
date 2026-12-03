@@ -577,6 +577,198 @@ p.write_bytes(b'bag-stub')""")
         self.assertEqual(document["recordFacts"]["status"], "closed")
         return document
 
+    def test_topic_coverage_tracks_startup_unpublished_and_finalized_first_sample_evidence(self):
+        if "sys.argv[1:]" not in SCRIPT:
+            self.skipTest("standalone fragment run; full recipe exercised in isolated checkout")
+        topics = [
+            "/clock",
+            "/tf",
+            "/uav1/mavros/state",
+            "/uav1/mavros/vision_pose/pose",
+            "/uav1/pose",
+        ]
+        published = ["/clock", "/tf", "/uav1/mavros/state", "/uav1/pose"]
+        server = SimpleXMLRPCServer(("127.0.0.1", 0), logRequests=False)
+        uri = "http://127.0.0.1:%s" % server.server_address[1]
+
+        def child_identity():
+            for recipe in self._descendants(os.getpid()):
+                for pid in sorted(self._descendants(recipe)):
+                    try:
+                        argv = Path("/proc/%d/cmdline" % pid).read_bytes().split(b"\0")
+                    except (FileNotFoundError, PermissionError):
+                        continue
+                    if any(arg.endswith(("/" + SIM_RECORDER).encode()) for arg in argv):
+                        name = next((arg.split(b":=", 1)[1] for arg in argv if arg.startswith(b"__name:=")), b"")
+                        return pid, "/" + name.decode() if name else "/record_%d" % pid
+            return None, None
+
+        server.register_function(lambda _c, _s: [1, "topics", [[t, "std_msgs/String"] for t in published]], "getPublishedTopics")
+        server.register_function(lambda _c: (
+            lambda pid, name: [1, "state", [
+                [[t, ["/pub"]] for t in published],
+                [[t, [name]] for t in topics] if pid else [],
+                [],
+            ]]
+        )(*child_identity()), "getSystemState")
+        server.register_function(lambda _c, name: (
+            [1, "uri", uri] if child_identity()[1] == name else [-1, "unknown", ""]
+        ), "lookupNode")
+        server.register_function(lambda _c: (
+            lambda pid, _n: [1, "pid", pid] if pid is not None else [-1, "no child", 0]
+        )(*child_identity()), "getPid")
+        server.register_function(lambda _c: [1, "bus", [
+            [idx, "/pub", "i", "TCPROS", topic, True] for idx, topic in enumerate(published)
+        ]], "getBusInfo")
+        server.register_function(lambda _c: [1, "subscriptions", [[t, "*"] for t in topics]], "getSubscriptions")
+        server.register_function(lambda _c, name: [1, "found", True] if name == "/use_sim_time" else [-1, "missing", 0], "getParam")
+        master_uri = master_probe(self, server)
+
+        setup = '''
+import json, threading, types
+from pathlib import Path
+def readiness_host(_address, routes, **kwargs):
+    host = types.SimpleNamespace(close=lambda: None)
+    def probe():
+        call = types.SimpleNamespace(query="wait_ready_ms=30000", remaining=lambda: 3.0,
+                                     check_cancelled=lambda: None)
+        reply = routes[("GET", "/v1/describe")](call, None)
+        result = Path(os.environ["RECORDER_READY_RESULT"])
+        staging = result.with_suffix(".tmp")
+        staging.write_text(json.dumps(reply))
+        staging.replace(result)
+    def start():
+        threading.Thread(target=probe, daemon=True).start()
+        return host
+    host.start = start
+    return host
+xrpc.Host = readiness_host
+'''
+        root = self.directory / "ros"
+        native = root / SIM_RECORDER
+        native.parent.mkdir(parents=True)
+        # Child writes a genuine ROS1 Bag v2.0 file with chunk + Index Data (op=0x04) + Connection (0x07) + Chunk Info (0x06).
+        native.write_text('''#!/usr/bin/env python3
+import json, os, struct, sys, time
+from pathlib import Path
+
+def rec(fields, data):
+    header = b"".join(struct.pack("<I", len(k) + 1 + len(v)) + k + b"=" + v for k, v in fields)
+    return struct.pack("<I", len(header)) + header + struct.pack("<I", len(data)) + data
+
+def tpack(ns):
+    return struct.pack("<II", ns // 10**9, ns % 10**9)
+
+deadline = time.monotonic() + 4
+ready = Path(os.environ["RECORDER_READY_RESULT"])
+while not ready.exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+if not ready.exists():
+    raise SystemExit("describe did not release")
+
+prefix = sys.argv[sys.argv.index("--output-name") + 1]
+active = Path(prefix + "_0.bag.active")
+
+conns = [
+    (0, "/clock", "rosgraph_msgs/Clock", [1700000001000000000, 1700000001100000000]),
+    (1, "/uav1/mavros/state", "mavros_msgs/State", [1700000001500000000, 1700000001250000000, 1700000001750000000]),
+    (2, "/tf", "tf2_msgs/TFMessage", [1700000001300000000]),
+]
+conn_records = b""
+chunk_payload = b""
+index_records = b""
+chunk_info_pairs = b""
+all_stamps = []
+for cid, topic, dtype, stamps in conns:
+    cdata = b"".join(struct.pack("<I", len(k) + 1 + len(v)) + k + b"=" + v for k, v in (
+        (b"topic", topic.encode()), (b"type", dtype.encode()), (b"md5sum", b"0"), (b"message_definition", b"")
+    ))
+    conn_records += rec([(b"op", b"\\x07"), (b"conn", struct.pack("<I", cid)), (b"topic", topic.encode())], cdata)
+    idx_data = b"".join(tpack(ns) + struct.pack("<I", 0) for ns in stamps)
+    index_records += rec([(b"op", b"\\x04"), (b"ver", struct.pack("<I", 1)),
+                          (b"conn", struct.pack("<I", cid)), (b"count", struct.pack("<I", len(stamps)))], idx_data)
+    chunk_info_pairs += struct.pack("<II", cid, len(stamps))
+    all_stamps.extend(stamps)
+chunk_payload += conn_records
+chunk_rec = rec([(b"op", b"\\x05"), (b"compression", b"none"), (b"size", struct.pack("<I", len(chunk_payload)))], chunk_payload)
+
+magic = b"#ROSBAG V2.0\\n"
+placeholder_header = rec([
+    (b"op", b"\\x03"),
+    (b"index_pos", struct.pack("<Q", 0)),
+    (b"conn_count", struct.pack("<I", len(conns))),
+    (b"chunk_count", struct.pack("<I", 1)),
+], b"")
+chunk_pos = len(magic) + len(placeholder_header)
+index_pos = chunk_pos + len(chunk_rec) + len(index_records)
+bag_header = rec([
+    (b"op", b"\\x03"),
+    (b"index_pos", struct.pack("<Q", index_pos)),
+    (b"conn_count", struct.pack("<I", len(conns))),
+    (b"chunk_count", struct.pack("<I", 1)),
+], b"")
+chunk_info = rec([
+    (b"op", b"\\x06"),
+    (b"ver", struct.pack("<I", 1)),
+    (b"chunk_pos", struct.pack("<Q", chunk_pos)),
+    (b"start_time", tpack(min(all_stamps))),
+    (b"end_time", tpack(max(all_stamps))),
+    (b"count", struct.pack("<I", len(conns))),
+], chunk_info_pairs)
+active.write_bytes(magic + bag_header + chunk_rec + index_records + conn_records + chunk_info)
+active.rename(str(active)[:-7])
+''')
+        native.chmod(0o700)
+        manifest = {"schemaVersion": 1, "recordNamingVersion": 1, "recordingId": "f" * 32,
+                    "recordingProfile": "general", "topics": topics, "estimatedBytes": 0,
+                    "experimentName": "coverage-test", "runMode": "simulation", "targetId": "local",
+                    "sessionId": "coverage-session", "runId": "coverage-run"}
+        directory = self.directory / "Experiments" / "Coverage"
+        prefix = directory / "record"
+        command = [sys.executable, "-c", RECORDER_TRANSPORT_STUB + setup + RUNTIME_SCRIPT, str(root), str(prefix),
+                   json.dumps(topics), "64", "1", "1", "none", "true", "1", "0", "1", json.dumps(manifest)]
+        result = subprocess.run(command, text=True, capture_output=True, timeout=10,
+                                env=dict(os.environ,
+                                         ROS_MASTER_URI=master_uri,
+                                         XGC_USER_FILES_DIR=str(self.directory),
+                                         XGC_RECORDER_RUN_ID="coverage-run",
+                                         RECORDER_READY_RESULT=str(self.directory / "ready.json"),
+                                         XGC_RECORDER_SOCKET=str(self.directory / "rpc.sock")))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        # 1. Verify live /v1/describe facts distinguish published vs unpublished safety topics without breaking ready.
+        reply = json.loads((self.directory / "ready.json").read_text())
+        self.assertTrue(reply["ready"])
+        arm_cov = reply["facts"]["topicCoverage"]
+        self.assertEqual(arm_cov["evidence"], "startup-graph-observed-not-samples")
+        self.assertEqual(arm_cov["unpublishedAtArmTopics"], ["/uav1/mavros/vision_pose/pose"])
+        self.assertEqual(arm_cov["missingSafetyCriticalAtArm"], ["/uav1/mavros/vision_pose/pose"])
+        self.assertEqual(arm_cov["publishedAtArmTopics"], ["/clock", "/tf", "/uav1/mavros/state", "/uav1/pose"])
+        self.assertEqual(arm_cov["topics"]["/uav1/mavros/vision_pose/pose"]["coverageStatus"], "unpublished_at_arm")
+        self.assertEqual(arm_cov["topics"]["/uav1/mavros/state"]["coverageStatus"], "connected_samples_unverified")
+
+        # 2. Verify finalized session-manifest.json distinguishes observed vs zero_samples vs selected_but_unpublished.
+        final = json.loads((directory / "session-manifest.json").read_text())
+        cov = final["topicCoverage"]
+        self.assertEqual(cov, final["recordFacts"]["topicCoverage"])
+        self.assertEqual(cov["evidence"], "finalized-bag-index")
+        self.assertEqual(cov["observedSampleTopics"], ["/clock", "/tf", "/uav1/mavros/state"])
+        self.assertEqual(cov["zeroSampleTopics"], ["/uav1/mavros/vision_pose/pose", "/uav1/pose"])
+        self.assertEqual(cov["unpublishedSelectedTopics"], ["/uav1/mavros/vision_pose/pose"])
+        self.assertEqual(cov["missingSafetyCriticalTopics"], ["/uav1/mavros/vision_pose/pose", "/uav1/pose"])
+        self.assertEqual(cov["topics"]["/uav1/mavros/state"]["sampleCount"], 3)
+        self.assertEqual(cov["topics"]["/uav1/mavros/state"]["firstSampleTimeNs"], "1700000001250000000")
+        self.assertEqual(cov["topics"]["/uav1/mavros/state"]["coverageStatus"], "observed")
+        self.assertEqual(cov["topics"]["/clock"]["sampleCount"], 2)
+        self.assertEqual(cov["topics"]["/clock"]["firstSampleTimeNs"], "1700000001000000000")
+        self.assertEqual(cov["topics"]["/uav1/mavros/vision_pose/pose"]["sampleCount"], 0)
+        self.assertIsNone(cov["topics"]["/uav1/mavros/vision_pose/pose"]["firstSampleTimeNs"])
+        self.assertEqual(cov["topics"]["/uav1/mavros/vision_pose/pose"]["coverageStatus"], "selected_but_unpublished")
+        self.assertEqual(cov["topics"]["/uav1/pose"]["sampleCount"], 0)
+        self.assertEqual(cov["topics"]["/uav1/pose"]["coverageStatus"], "zero_samples")
+        self.assertIs(final["recordFacts"]["timebase"]["clockSampleObserved"], True)
+        self.assertEqual(final["recordFacts"]["timebase"]["clockSampleEvidence"], "finalized-bag-index")
+
 
 if __name__ == "__main__":
     unittest.main()

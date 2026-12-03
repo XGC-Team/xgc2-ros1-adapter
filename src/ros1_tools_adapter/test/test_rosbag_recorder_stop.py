@@ -227,6 +227,312 @@ active.rename(str(active)[:-7])
         self.assertFalse((self.archive / "record.bag").exists())
         self.assertNotEqual(self.manifest()["status"], "stopped")
 
+    def test_preflight_enforces_non_zero_default_budget_and_soft_reserve_margin(self):
+        root = self.directory / "ros"
+        native = root / SIM_RECORDER
+        native.parent.mkdir(parents=True)
+        native.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+        native.chmod(0o700)
+        topics = ["/tf"]
+        manifest = {"schemaVersion": 1, "recordNamingVersion": 1, "recordingId": "d" * 32,
+                    "recordingProfile": "general", "topics": topics, "estimatedBytes": 0,
+                    "experimentName": "Preflight margin", "runMode": "simulation", "targetId": "local"}
+        archive = self.directory / "Experiments" / "Preflight"
+        # minFreeSpaceGiB=1 -> reserve=1 GiB, soft_reserve=1.5 GiB; split=64 MiB * 1 -> default non-video budget=64 MiB.
+        for label, free_bytes in (
+            ("below-soft-reserve", 1024 ** 3 + 256 * 1024 * 1024),
+            ("below-non-video-budget", 1024 ** 3 + 512 * 1024 * 1024 + 32 * 1024 * 1024),
+        ):
+            with self.subTest(case=label):
+                patch_disk = f'''
+import collections, os, shutil
+_Usage = collections.namedtuple("_Usage", ["total", "used", "free"])
+os.statvfs = lambda _path: type("Capacity", (), {{"f_bavail": {free_bytes}, "f_frsize": 1}})()
+'''
+                command = [sys.executable, "-c", RECORDER_TRANSPORT_STUB + patch_disk + RUNTIME_SCRIPT,
+                           str(root), str(archive / "record"), json.dumps(topics),
+                           "64", "1", "1", "none", "true", "1", "0", "1", json.dumps(manifest)]
+                result = subprocess.run(command, text=True, capture_output=True, timeout=8,
+                                        env=dict(os.environ,
+                                                 ROS_MASTER_URI=master_probe(self),
+                                                 XGC_USER_FILES_DIR=str(self.directory),
+                                                 XGC_RECORDER_RUN_ID="preflight-test",
+                                                 XGC_RECORDER_SOCKET=str(self.directory / "rpc.sock")))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ROS bag capacity preflight failed", result.stderr)
+                self.assertFalse((archive / "session-manifest.json").exists())
+
+    def test_live_low_free_space_guard_stops_only_recorder_and_finalizes_cleanly(self):
+        root = self.directory / "ros"
+        native = root / "lib/rosbag/record"
+        native.parent.mkdir(parents=True)
+        native.write_text('''#!/usr/bin/env python3
+import os, signal, sys, time
+from pathlib import Path
+prefix = sys.argv[sys.argv.index('--output-name') + 1]
+active = Path(prefix + '_0.bag.active')
+stopping = False
+def stop(signum, frame):
+    global stopping
+    Path(os.environ['STOP_OBSERVED']).write_text(str(signum))
+    stopping = True
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+active.write_bytes(b'owned-native-recording')
+Path(os.environ['CHILD_READY']).write_text(str(os.getpid()))
+while not stopping:
+    time.sleep(.01)
+active.rename(str(active)[:-7])
+''')
+        native.chmod(0o700)
+        topics = ["/tf"]
+        manifest = {"schemaVersion": 1, "recordNamingVersion": 1, "recordingId": "e" * 32,
+                    "recordingProfile": "general", "topics": topics, "estimatedBytes": 0,
+                    "experimentName": "Live disk guard", "runMode": "physical", "targetId": "edge-01",
+                    "sessionId": "s", "runId": "e" * 32, "slotIds": ["one"]}
+        self.archive = self.directory / "Experiments" / "LowDisk"
+        low_free = 1024 ** 3 + 256 * 1024 * 1024  # 1.25 GiB: above --min-space=1G, below soft_reserve=1.5 GiB
+        soft_reserve = 1024 ** 3 + 512 * 1024 * 1024
+        ready_marker = str(self.directory / "child-ready")
+        patch_disk = f'''
+import collections, os, shutil
+_Usage = collections.namedtuple("_Usage", ["total", "used", "free"])
+def _dynamic_disk_usage(_path):
+    free = {low_free} if os.path.exists({ready_marker!r}) else (10 << 30)
+    return _Usage(10 << 30, (10 << 30) - free, free)
+os.statvfs = lambda path: type("Capacity", (), {{"f_bavail": _dynamic_disk_usage(path).free, "f_frsize": 1}})()
+'''
+        command = [sys.executable, "-c", RECORDER_TRANSPORT_STUB + patch_disk + RUNTIME_SCRIPT,
+                   str(root), str(self.archive / "record"), json.dumps(topics),
+                   "64", "1", "1", "none", "true", "1", "0", "1", json.dumps(manifest)]
+        started = time.monotonic()
+        self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=True, start_new_session=True, env=dict(os.environ,
+                                        ROS_MASTER_URI=master_probe(self),
+                                        XGC_USER_FILES_DIR=str(self.directory), XGC_RECORDER_RUN_ID="disk-guard-test",
+                                        XGC_RECORDER_SOCKET=str(self.directory / "rpc.sock"),
+                                        STOP_OBSERVED=str(self.directory / "signal-observed"),
+                                        CHILD_READY=ready_marker))
+        stdout, stderr = self.process.communicate(timeout=8)
+        elapsed = time.monotonic() - started
+        self.assertEqual(self.process.returncode, 0, stdout + stderr)
+        self.assertIn("XGC_RECORDING_LOW_SPACE_STOPPED", stdout)
+        self.assertGreaterEqual(elapsed, 4.5, "live guard should fire on the periodic 5 s check")
+        self.assertEqual(int((self.directory / "signal-observed").read_text()), signal.SIGINT)
+        self.assertEqual((self.archive / "record.bag").read_bytes(), BAG_BYTES)
+        self.assertFalse((self.archive / "record_0.bag.active").exists())
+        final = self.manifest()
+        self.assertEqual(final["status"], "stopped")
+        self.assertEqual(final["archiveFinalizationState"], "finalized")
+        self.assertTrue(final["capacityLimitReached"])
+        # This master supplies no recorder registration, so the guard has to
+        # publish its receipt even though no ready fact can have been issued.
+        self.assertFalse((final.get("recordFacts") or {}).get("timebase"))
+        notice = json.loads((self.archive / "recording-capacity.json").read_text())
+        self.assertEqual([notice["sessionId"], notice["runId"], notice["slotIds"]], ["s", "e" * 32, ["one"]])
+        self.assertEqual(notice["capacityAlert"]["observedAt"], final["capacityAlert"]["observedAt"])
+        self.assertEqual(notice["capacityStopReason"], "low_free_space")
+        self.assertEqual(final["capacityStopReason"], "low_free_space")
+        self.assertEqual(final["capacityAlertKind"], "low_space")
+        self.assertEqual(final["capacityProbeStatus"], "low_space")
+        self.assertEqual(final["capacityProbeConsecutiveFailures"], 0)
+        self.assertNotIn("capacityProbeError", final)
+        self.assertEqual(final["capacityAlert"]["kind"], "recording.capacity_alert")
+        self.assertEqual(final["capacityAlert"]["capacityAlertKind"], "low_space")
+        self.assertEqual(final["capacityAlert"]["reason"], "low_free_space")
+        self.assertEqual(final["capacityAlert"]["event"], "low_space_stopped")
+        self.assertIs(final["capacityAlert"]["recordingStopped"], True)
+        self.assertIs(final["capacityAlert"]["flightControlAffected"], False)
+        self.assertEqual(final["capacityAlert"]["freeBytes"], low_free)
+        self.assertEqual(final["capacityAlert"]["thresholdBytes"], soft_reserve)
+        self.assertTrue(any(ev["capacityAlertKind"] == "low_space" for ev in final["capacityEvents"]))
+        self.assertEqual(final["capacityFreeBytes"], low_free)
+        self.assertEqual(final["capacityThresholdBytes"], soft_reserve)
+        self.assertEqual(final["capacityObservedFreeBytes"], low_free)
+        self.assertEqual(final["capacitySoftReserveBytes"], soft_reserve)
+        self.assertIn("capacityGuardTriggeredAt", final)
+        self.assertEqual(final["capacityPreflight"]["softReserveBytes"], soft_reserve)
+        self.assertEqual(final["capacityPreflight"]["defaultNonVideoBudgetBytes"], 64 * 1024 * 1024)
+        self.assertEqual(len(final["parts"]), 1)
+        self.assertEqual(final["parts"][0]["size"], len(BAG_BYTES))
+
+    def test_live_disk_probe_oserror_is_surfaced_as_probe_error_never_low_space(self):
+        root = self.directory / "ros"
+        native = root / "lib/rosbag/record"
+        native.parent.mkdir(parents=True)
+        native.write_text('''#!/usr/bin/env python3
+import os, signal, sys, time
+from pathlib import Path
+prefix = sys.argv[sys.argv.index('--output-name') + 1]
+active = Path(prefix + '_0.bag.active')
+stopping = False
+def stop(signum, frame):
+    global stopping
+    Path(os.environ['STOP_OBSERVED']).write_text(str(signum))
+    stopping = True
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+active.write_bytes(b'owned-native-recording')
+Path(os.environ['CHILD_READY']).write_text(str(os.getpid()))
+while not stopping:
+    time.sleep(.01)
+active.rename(str(active)[:-7])
+''')
+        native.chmod(0o700)
+        topics = ["/tf"]
+        manifest = {"schemaVersion": 1, "recordNamingVersion": 1, "recordingId": "a" * 32,
+                    "recordingProfile": "general", "topics": topics, "estimatedBytes": 0,
+                    "experimentName": "Live disk probe error", "runMode": "physical", "targetId": "edge-02"}
+        self.archive = self.directory / "Experiments" / "ProbeError"
+        ready_marker = str(self.directory / "child-ready")
+        patch_disk = f'''
+import collections, errno, os, shutil
+_Usage = collections.namedtuple("_Usage", ["total", "used", "free"])
+def _failing_disk_usage(_path):
+    if os.path.exists({ready_marker!r}):
+        raise OSError(errno.EIO, "statvfs I/O error")
+    return _Usage(10 << 30, 1 << 30, 9 << 30)
+os.statvfs = lambda path: type("Capacity", (), {{"f_bavail": _failing_disk_usage(path).free, "f_frsize": 1}})()
+'''
+        command = [sys.executable, "-c", RECORDER_TRANSPORT_STUB + patch_disk + RUNTIME_SCRIPT,
+                   str(root), str(self.archive / "record"), json.dumps(topics),
+                   "64", "1", "1", "none", "true", "1", "0", "1", json.dumps(manifest)]
+        self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=True, start_new_session=True, env=dict(os.environ,
+                                        ROS_MASTER_URI=master_probe(self),
+                                        XGC_USER_FILES_DIR=str(self.directory), XGC_RECORDER_RUN_ID="probe-error-test",
+                                        XGC_RECORDER_SOCKET=str(self.directory / "rpc.sock"),
+                                        STOP_OBSERVED=str(self.directory / "signal-observed"),
+                                        CHILD_READY=ready_marker))
+        deadline = time.monotonic() + 5
+        while not Path(ready_marker).exists() and self.process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(Path(ready_marker).exists(), "native recorder child did not start")
+        self.child_pid = int(Path(ready_marker).read_text())
+
+        # Wait past one periodic 5 s live probe interval and assert manifest surfaced probe_error
+        # without falsely stopping the recorder child as low_free_space.
+        probe_deadline = time.monotonic() + 9.0
+        observed_live = None
+        while time.monotonic() < probe_deadline:
+            manifest_file = self.archive / "session-manifest.json"
+            if manifest_file.exists():
+                doc = json.loads(manifest_file.read_text())
+                if doc.get("capacityAlertKind") == "probe_error":
+                    observed_live = doc
+                    break
+            time.sleep(0.05)
+        self.assertIsNotNone(observed_live, "live OSError probe failure was swallowed instead of surfaced")
+        self.assertIsNone(self.process.poll(), "probe_error must not falsely terminate recording as low_space")
+        self.assertFalse(observed_live.get("capacityLimitReached", False))
+        self.assertNotIn("capacityStopReason", observed_live)
+        self.assertEqual(observed_live["capacityAlertKind"], "probe_error")
+        self.assertEqual(observed_live["capacityProbeStatus"], "probe_error")
+        self.assertIn("statvfs I/O error", observed_live["capacityProbeError"])
+        self.assertGreaterEqual(observed_live["capacityProbeConsecutiveFailures"], 1)
+        self.assertEqual(observed_live["capacityAlert"]["capacityAlertKind"], "probe_error")
+        self.assertEqual(observed_live["capacityAlert"]["reason"], "disk_probe_error")
+        self.assertIsNone(observed_live["capacityAlert"]["freeBytes"])
+        self.assertIs(observed_live["capacityAlert"]["recordingStopped"], False)
+
+        # Normal operator stop still finalizes cleanly and retains the probe_error record.
+        final = self.cancel_and_read(signal.SIGTERM, returncode=0)
+        self.assertEqual(final["status"], "stopped")
+        self.assertEqual(final["archiveFinalizationState"], "finalized")
+        self.assertFalse(final["capacityLimitReached"])
+        self.assertNotIn("capacityStopReason", final)
+        self.assertEqual(final["capacityAlertKind"], "probe_error")
+        self.assertEqual(final["capacityProbeStatus"], "probe_error")
+        self.assertIn("statvfs I/O error", final["capacityProbeError"])
+        self.assertGreaterEqual(final["capacityProbeConsecutiveFailures"], 2)
+        self.assertTrue(any(ev["capacityAlertKind"] == "probe_error" for ev in final["capacityEvents"]))
+
+    def test_monitor_disk_space_unit_distinguishes_probe_error_recovery_and_low_space(self):
+        import ast
+        import collections
+        import errno
+
+        script_path = Path(__file__).resolve().parents[1] / "scripts/rosbag_recorder.py"
+        tree = ast.parse(script_path.read_text())
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_monitor_disk_space")
+        ns = {"MAX_CAPACITY_EVENTS": 64}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(script_path), "exec"), ns)
+        monitor = ns["_monitor_disk_space"]
+
+        Usage = collections.namedtuple("Usage", ["total", "used", "free"])
+        state = {
+            "limitReached": False,
+            "stopReason": None,
+            "alertKind": None,
+            "probeStatus": "ok",
+            "probeError": None,
+            "consecutiveProbeFailures": 0,
+            "totalProbeFailures": 0,
+            "observedFreeBytes": 5 << 30,
+            "lastCheckedAt": None,
+            "latestAlert": None,
+        }
+        doc = {}
+        stops = []
+
+        # 1. Two consecutive OSError probes increment consecutive failure count without triggering low_space.
+        def fail_probe(_path):
+            raise OSError(errno.ESTALE, "stale mount")
+
+        changed1, ev1 = monitor(
+            "/tmp/out", 1024, state, doc,
+            host="edge-01", rec_id="rec-1",
+            disk_usage_fn=fail_probe, now_fn=lambda: "2026-12-02T11:00:01Z",
+            on_low_space=stops.append,
+        )
+        changed2, ev2 = monitor(
+            "/tmp/out", 1024, state, doc,
+            host="edge-01", rec_id="rec-1",
+            disk_usage_fn=fail_probe, now_fn=lambda: "2026-12-02T11:00:03Z",
+            on_low_space=stops.append,
+        )
+        self.assertTrue(changed1 and changed2)
+        self.assertEqual(stops, [])
+        self.assertFalse(state["limitReached"])
+        self.assertEqual(ev1["capacityAlertKind"], "probe_error")
+        self.assertEqual(ev2["consecutiveProbeFailures"], 2)
+        self.assertEqual(doc["capacityAlertKind"], "probe_error")
+        self.assertEqual(doc["capacityProbeStatus"], "probe_error")
+        self.assertIn("stale mount", doc["capacityProbeError"])
+        self.assertEqual(doc["capacityProbeConsecutiveFailures"], 2)
+
+        # 2. Healthy probe clears consecutive failures and resets probeStatus to ok while retaining event history.
+        changed3, ev3 = monitor(
+            "/tmp/out", 1024, state, doc,
+            host="edge-01", rec_id="rec-1",
+            disk_usage_fn=lambda _p: Usage(10000, 5000, 5000),
+            now_fn=lambda: "2026-12-02T11:00:05Z",
+            on_low_space=stops.append,
+        )
+        self.assertTrue(changed3)
+        self.assertIsNone(ev3)
+        self.assertEqual(doc["capacityProbeStatus"], "ok")
+        self.assertEqual(doc["capacityProbeConsecutiveFailures"], 0)
+        self.assertNotIn("capacityProbeError", doc)
+        self.assertEqual(len(doc["capacityEvents"]), 2)
+
+        # 3. Confirmed low free space emits low_space alert and invokes on_low_space callback.
+        changed4, ev4 = monitor(
+            "/tmp/out", 1024, state, doc,
+            host="edge-01", rec_id="rec-1",
+            disk_usage_fn=lambda _p: Usage(10000, 9500, 500),
+            now_fn=lambda: "2026-12-02T11:00:07Z",
+            on_low_space=stops.append,
+        )
+        self.assertTrue(changed4)
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(ev4["capacityAlertKind"], "low_space")
+        self.assertEqual(ev4["freeBytes"], 500)
+        self.assertEqual(doc["capacityAlertKind"], "low_space")
+        self.assertEqual(doc["capacityStopReason"], "low_free_space")
+        self.assertTrue(doc["capacityLimitReached"])
+        self.assertEqual(len(doc["capacityEvents"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
