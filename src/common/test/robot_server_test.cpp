@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <sys/stat.h>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 
 namespace xgc2_ros1_robot_adapter {
@@ -3336,6 +3337,824 @@ TEST_F(ServerMasterWatch, StopsCleanlyWhileWaitingForTheMaster) {
   server_->RequestStop();
   EXPECT_EQ(kExitOk, join());
   EXPECT_TRUE(world_.contains("ros-shutdown"));
+}
+
+// Deterministic native robot whose telemetry is emitted explicitly by tests
+// with exact timestamps and zero background Periodic() chatter.
+class ManualRobot final : public NativeRobot {
+public:
+  ManualRobot(RobotConfig config, TelemetryEmitter emit)
+      : config_(std::move(config)), emit_(std::move(emit)) {}
+  void Stop() override {}
+  void Periodic() override {}
+  void SetStatusDemand(const std::set<std::string> &channels) override {
+    std::vector<xgc::robot::v1::RobotMessage> initial;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (const auto &ch : channels) {
+        if (!demand_.count(ch)) {
+          const auto found = seeds_.find(ch);
+          if (found != seeds_.end())
+            initial.push_back(buildMessage(
+                ch, found->second.sequence, found->second.observed_unix_nanos,
+                found->second.source_time_nanos, found->second.payload_json));
+        }
+      }
+      demand_ = channels;
+      changed_.notify_all();
+    }
+    for (auto &msg : initial)
+      emit_(std::move(msg));
+  }
+  std::optional<NativeHealth> DescribeHealth() override {
+    return NativeHealth{true, "healthy"};
+  }
+  bool RequiresControl(const operation::OperationRequest &) const override {
+    return false;
+  }
+  bool IsControlRelease(const operation::OperationRequest &) const override {
+    return false;
+  }
+  milliseconds ControlSilenceLimit() const override { return milliseconds(0); }
+  bool RetireControl(std::string *) override { return true; }
+  std::uint64_t Execute(const operation::OperationRequest &request, CommandIo &,
+                        CommandCompletion complete) override {
+    complete(event(request, operation::OPERATION_PHASE_SUCCEEDED));
+    return 0;
+  }
+  void seedOnDemand(const std::string &channel_id, std::uint64_t sequence,
+                    std::int64_t observed_unix_nanos,
+                    std::int64_t source_time_nanos,
+                    const std::string &payload_json) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    seeds_[channel_id] = Seed{sequence, observed_unix_nanos, source_time_nanos,
+                              payload_json};
+  }
+  void emitSample(const std::string &channel_id, std::uint64_t sequence,
+                  std::int64_t observed_unix_nanos,
+                  std::int64_t source_time_nanos,
+                  const std::string &payload_json) {
+    emit_(buildMessage(channel_id, sequence, observed_unix_nanos,
+                       source_time_nanos, payload_json));
+  }
+  bool waitDemand(const std::set<std::string> &expected,
+                  milliseconds budget = milliseconds(2000)) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return changed_.wait_for(lock, budget,
+                             [&] { return demand_ == expected; });
+  }
+
+private:
+  struct Seed {
+    std::uint64_t sequence = 0;
+    std::int64_t observed_unix_nanos = 0;
+    std::int64_t source_time_nanos = 0;
+    std::string payload_json;
+  };
+  xgc::robot::v1::RobotMessage
+  buildMessage(const std::string &channel_id, std::uint64_t sequence,
+               std::int64_t observed_unix_nanos, std::int64_t source_time_nanos,
+               const std::string &payload_json) const {
+    xgc::robot::v1::RobotMessage message;
+    message.set_robot_id(config_.robot_id);
+    message.set_channel_id(channel_id);
+    auto *envelope = message.mutable_message();
+    envelope->set_sequence(sequence);
+    envelope->set_observed_unix_nanos(observed_unix_nanos);
+    envelope->mutable_source_time()->set_nanoseconds(source_time_nanos);
+    auto *payload = envelope->mutable_payload();
+    payload->set_encoding(xgc::v1::PAYLOAD_ENCODING_JSON);
+    payload->set_value(payload_json);
+    return message;
+  }
+
+  RobotConfig config_;
+  TelemetryEmitter emit_;
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  std::set<std::string> demand_;
+  std::map<std::string, Seed> seeds_;
+};
+
+class ServerStatusCoalescing : public Fixture {
+protected:
+  void startManualReady(milliseconds coalesce_window) {
+    prepareOwnerInput(kTestProcessOwner);
+    auto factory = [this](RosNode &, const RobotConfig &config,
+                          TelemetryEmitter emit,
+                          std::string *) -> std::shared_ptr<NativeRobot> {
+      auto robot = std::make_shared<ManualRobot>(config, std::move(emit));
+      std::lock_guard<std::mutex> lock(robots_mutex_);
+      robots_[config.robot_id] = robot;
+      return robot;
+    };
+    server_ = std::make_unique<RobotServer>(options(), *binding_,
+                                            std::move(factory), quickTimings());
+    server_->SetStatusCoalesceWindowForTesting(coalesce_window);
+    finished_ = false;
+    thread_ = std::thread([this] {
+      exit_code_ = server_->Run();
+      finished_ = true;
+    });
+    for (int attempt = 0;
+         attempt < 500 && !finished_ && access(socket().c_str(), F_OK);
+         ++attempt)
+      std::this_thread::sleep_for(milliseconds(5));
+    client_ = std::make_unique<Client>(socket());
+    const auto described = client_->describe(10000);
+    ASSERT_TRUE(described.status.ok()) << described.status.error_message();
+    ASSERT_TRUE(described.response.ready());
+  }
+
+  static wire::MemberRegistration
+  registrationWithChannels(const std::string &robot,
+                           const std::string &robot_namespace,
+                           const std::vector<std::string> &channels) {
+    wire::MemberRegistration result;
+    *result.mutable_identity() = identity(robot);
+    auto *configuration = result.mutable_configuration();
+    configuration->set_robot_id(robot);
+    configuration->set_profile_id("manual.profile");
+    (*configuration->mutable_parameters())["namespace"] = robot_namespace;
+    for (const auto &channel_id : channels) {
+      auto *channel = configuration->add_channels();
+      channel->set_channel_id(channel_id);
+      channel->set_enabled(true);
+    }
+    return result;
+  }
+
+  std::shared_ptr<ManualRobot> robot(const std::string &id) {
+    std::lock_guard<std::mutex> lock(robots_mutex_);
+    return robots_.at(id);
+  }
+
+  std::mutex robots_mutex_;
+  std::map<std::string, std::shared_ptr<ManualRobot>> robots_;
+};
+
+TEST_F(ServerStatusCoalescing,
+       CoalescesStaggeredContinuousChannelsDeltaOnlyAndPreservesTimestamps) {
+  // 160 ms non-sliding window with emissions at 0, +30, +60, +90 ms:
+  // non-sliding flushes at ~160 ms (<215 ms); a sliding window would flush at
+  // ~250 ms and strictly fail the upper bound.
+  startManualReady(milliseconds(160));
+  wire::ApplyMembersRequest apply;
+  *apply.add_members() = registrationWithChannels(
+      "r1", "/test/r1",
+      {"state.velocity", "state.mocap.velocity", "state.mocap.speed",
+       "vrpn.velocity", "vrpn.acceleration"});
+  ASSERT_TRUE(client_->apply(apply).status.ok());
+  auto r1 = robot("r1");
+
+  // Seed a baseline sample on vrpn.acceleration so it arrives in the immediate
+  // initial snapshot and then stays silent.
+  r1->seedOnDemand("vrpn.acceleration", 1, 1000001000LL, 2000001000LL,
+                   "{\"ax\":0.1}");
+
+  Client::Watch watch(*client_, milliseconds(20000),
+                      Client::Watch::broadSelection());
+  ASSERT_TRUE(watch.wait([](const wire::SubscribeStatusResponse &frame) {
+    for (const auto &member : frame.members())
+      for (const auto &msg : member.messages())
+        if (msg.channel_id() == "vrpn.acceleration" &&
+            msg.message().sequence() == 1)
+          return true;
+    return false;
+  }));
+
+  const auto frames_before = watch.frames().size();
+  const auto work_before = server_->SnapshotStatusWork();
+  const auto t0 = Clock::now();
+
+  // Emit four staggered display-only kinematic channels across 90 ms inside the
+  // 160 ms non-sliding window; leave vrpn.acceleration untouched.
+  r1->emitSample("state.velocity", 10, 1700000000111000000LL,
+                 1700000000101000000LL, "{\"vx\":1}");
+  std::this_thread::sleep_for(milliseconds(30));
+  r1->emitSample("state.mocap.velocity", 11, 1700000000222000000LL,
+                 1700000000202000000LL, "{\"mvx\":2}");
+  std::this_thread::sleep_for(milliseconds(30));
+  r1->emitSample("state.mocap.speed", 12, 1700000000333000000LL,
+                 1700000000303000000LL, "{\"spd\":3}");
+  std::this_thread::sleep_for(milliseconds(30));
+  r1->emitSample("vrpn.velocity", 13, 1700000000444000000LL,
+                 1700000000404000000LL, "{\"vvx\":4}");
+
+  ASSERT_TRUE(watch.waitAfter(
+      frames_before,
+      [](const wire::SubscribeStatusResponse &frame) {
+        return frame.members_size() > 0;
+      },
+      milliseconds(2000)));
+  const auto elapsed = Clock::now() - t0;
+  EXPECT_GE(elapsed, milliseconds(135));
+  EXPECT_LT(elapsed, milliseconds(215));
+
+  // Verify no second follow-up frame is emitted after the single coalesced write.
+  std::this_thread::sleep_for(milliseconds(100));
+  const auto frames = watch.frames();
+  ASSERT_EQ(frames_before + 1, frames.size());
+  const auto work_after = server_->SnapshotStatusWork();
+  EXPECT_EQ(work_before.writes_started + 1, work_after.writes_started);
+
+  const auto &coalesced = frames.back();
+  ASSERT_EQ(1, coalesced.members_size());
+  EXPECT_EQ("r1", coalesced.members(0).identity().robot_id());
+  ASSERT_EQ(4, coalesced.members(0).messages_size());
+
+  std::map<std::string, wire::RobotMessage> by_channel;
+  for (const auto &msg : coalesced.members(0).messages())
+    by_channel.emplace(msg.channel_id(), msg);
+
+  EXPECT_EQ(0u, by_channel.count("vrpn.acceleration"))
+      << "silent neighbor channel must not be re-emitted";
+  ASSERT_EQ(1u, by_channel.count("state.velocity"));
+  ASSERT_EQ(1u, by_channel.count("state.mocap.velocity"));
+  ASSERT_EQ(1u, by_channel.count("state.mocap.speed"));
+  ASSERT_EQ(1u, by_channel.count("vrpn.velocity"));
+
+  EXPECT_EQ(10u, by_channel["state.velocity"].message().sequence());
+  EXPECT_EQ(1700000000111000000LL,
+            by_channel["state.velocity"].message().observed_unix_nanos());
+  EXPECT_EQ(1700000000101000000LL,
+            by_channel["state.velocity"].message().source_time().nanoseconds());
+  EXPECT_EQ("{\"vx\":1}",
+            by_channel["state.velocity"].message().payload().value());
+
+  EXPECT_EQ(11u, by_channel["state.mocap.velocity"].message().sequence());
+  EXPECT_EQ(1700000000222000000LL,
+            by_channel["state.mocap.velocity"].message().observed_unix_nanos());
+  EXPECT_EQ(
+      1700000000202000000LL,
+      by_channel["state.mocap.velocity"].message().source_time().nanoseconds());
+  EXPECT_EQ("{\"mvx\":2}",
+            by_channel["state.mocap.velocity"].message().payload().value());
+
+  EXPECT_EQ(12u, by_channel["state.mocap.speed"].message().sequence());
+  EXPECT_EQ(1700000000333000000LL,
+            by_channel["state.mocap.speed"].message().observed_unix_nanos());
+  EXPECT_EQ(
+      1700000000303000000LL,
+      by_channel["state.mocap.speed"].message().source_time().nanoseconds());
+  EXPECT_EQ("{\"spd\":3}",
+            by_channel["state.mocap.speed"].message().payload().value());
+
+  EXPECT_EQ(13u, by_channel["vrpn.velocity"].message().sequence());
+  EXPECT_EQ(1700000000444000000LL,
+            by_channel["vrpn.velocity"].message().observed_unix_nanos());
+  EXPECT_EQ(1700000000404000000LL,
+            by_channel["vrpn.velocity"].message().source_time().nanoseconds());
+  EXPECT_EQ("{\"vvx\":4}",
+            by_channel["vrpn.velocity"].message().payload().value());
+}
+
+TEST_F(ServerStatusCoalescing, EqualValueWithAdvancingSequenceIsNotDropped) {
+  startManualReady(milliseconds(50));
+  wire::ApplyMembersRequest apply;
+  *apply.add_members() =
+      registrationWithChannels("r1", "/test/r1", {"state.velocity"});
+  ASSERT_TRUE(client_->apply(apply).status.ok());
+  auto r1 = robot("r1");
+
+  const std::string identical_payload = "{\"vx\":1.25,\"vy\":-0.5,\"vz\":0.0}";
+  r1->seedOnDemand("state.velocity", 1, 1000LL, 500LL, identical_payload);
+  Client::Watch watch(*client_, milliseconds(20000),
+                      Client::Watch::broadSelection());
+
+  auto has_seq = [](std::uint64_t expected_seq, std::int64_t expected_obs,
+                    const std::string &expected_payload) {
+    return [=](const wire::SubscribeStatusResponse &frame) {
+      for (const auto &member : frame.members())
+        for (const auto &msg : member.messages())
+          if (msg.channel_id() == "state.velocity" &&
+              msg.message().sequence() == expected_seq &&
+              msg.message().observed_unix_nanos() == expected_obs &&
+              msg.message().payload().value() == expected_payload)
+            return true;
+      return false;
+    };
+  };
+
+  ASSERT_TRUE(watch.wait(has_seq(1, 1000LL, identical_payload)));
+
+  const auto after_first = watch.frames().size();
+  r1->emitSample("state.velocity", 2, 2000LL, 1500LL, identical_payload);
+  ASSERT_TRUE(
+      watch.waitAfter(after_first, has_seq(2, 2000LL, identical_payload)));
+
+  const auto after_second = watch.frames().size();
+  r1->emitSample("state.velocity", 3, 3000LL, 2500LL, identical_payload);
+  ASSERT_TRUE(
+      watch.waitAfter(after_second, has_seq(3, 3000LL, identical_payload)));
+}
+
+TEST_F(ServerStatusCoalescing,
+       ReadinessAndDiscreteChannelsFlushImmediatelyWithoutCoalesceDelay) {
+  // Large 400 ms window proves readiness/discrete channels never wait and that
+  // a 10 Hz state.pose stream easily satisfies a 100 ms readiness freshness
+  // limit checked at 125 ms.
+  startManualReady(milliseconds(400));
+  const std::vector<std::string> immediate_channels = {
+      "state.pose",         "state.mocap.pose",
+      "state.vision.pose",  "vrpn.position",
+      "state.imu",          "state.localization.error",
+      "state.power",        "setpoint.local",
+      "setpoint.attitude",  "diagnostic.stream-health"};
+  std::vector<std::string> all_channels = immediate_channels;
+  all_channels.push_back("state.velocity");
+
+  wire::ApplyMembersRequest apply;
+  *apply.add_members() =
+      registrationWithChannels("r1", "/test/r1", all_channels);
+  ASSERT_TRUE(client_->apply(apply).status.ok());
+  auto r1 = robot("r1");
+
+  r1->seedOnDemand("state.pose", 1, 1000LL, 900LL, "{\"x\":0}");
+  Client::Watch watch(*client_, milliseconds(20000),
+                      Client::Watch::broadSelection());
+  ASSERT_TRUE(watch.wait([](const wire::SubscribeStatusResponse &frame) {
+    for (const auto &member : frame.members())
+      for (const auto &msg : member.messages())
+        if (msg.channel_id() == "state.pose" && msg.message().sequence() == 1)
+          return true;
+    return false;
+  }));
+
+  // 125 ms readiness freshness scenario: sample 1 at t=0, sample 2 at t=100 ms
+  // must arrive immediately (<20 ms) so Core observes age ~25 ms (<100 ms cap)
+  // at t=125 ms instead of 125 ms.
+  const auto before_fresh = watch.frames().size();
+  std::this_thread::sleep_for(milliseconds(100));
+  const auto t_fresh = Clock::now();
+  r1->emitSample("state.pose", 2, 100000000LL, 100000000LL, "{\"x\":1}");
+  ASSERT_TRUE(watch.waitAfter(
+      before_fresh,
+      [](const wire::SubscribeStatusResponse &frame) {
+        for (const auto &member : frame.members())
+          for (const auto &msg : member.messages())
+            if (msg.channel_id() == "state.pose" &&
+                msg.message().sequence() == 2)
+              return true;
+        return false;
+      },
+      milliseconds(1000)));
+  EXPECT_LT(Clock::now() - t_fresh, milliseconds(25));
+
+  // Every readiness/predicate/discrete-field channel must flush immediately
+  // (<120 ms vs 400 ms window) and piggyback any dirty coalesced channel.
+  std::uint64_t seq = 10;
+  for (const auto &ch : immediate_channels) {
+    const auto idx = watch.frames().size();
+    const auto vel_seq = ++seq;
+    r1->emitSample("state.velocity", vel_seq,
+                   static_cast<std::int64_t>(vel_seq * 1000), 100LL,
+                   "{\"vx\":1}");
+    std::this_thread::sleep_for(milliseconds(10));
+    EXPECT_EQ(idx, watch.frames().size()) << ch;
+
+    const auto imm_seq = ++seq;
+    const auto t_emit = Clock::now();
+    r1->emitSample(ch, imm_seq, static_cast<std::int64_t>(imm_seq * 1000),
+                   200LL, "{\"ok\":true}");
+    ASSERT_TRUE(watch.waitAfter(
+        idx,
+        [&](const wire::SubscribeStatusResponse &frame) {
+          bool saw_imm = false, saw_vel = false;
+          for (const auto &member : frame.members())
+            for (const auto &msg : member.messages()) {
+              if (msg.channel_id() == ch &&
+                  msg.message().sequence() == imm_seq)
+                saw_imm = true;
+              if (msg.channel_id() == "state.velocity" &&
+                  msg.message().sequence() == vel_seq)
+                saw_vel = true;
+            }
+          return saw_imm && saw_vel;
+        },
+        milliseconds(1000)))
+        << ch;
+    EXPECT_LT(Clock::now() - t_emit, milliseconds(120)) << ch;
+  }
+}
+
+TEST_F(ServerStatusCoalescing,
+       UrgentChannelsPreemptCoalesceWindowAndPiggybackDirtyContinuousChannels) {
+  // Large 400 ms window makes urgent (<120 ms) vs coalesced unambiguous.
+  startManualReady(milliseconds(400));
+  wire::ApplyMembersRequest apply;
+  *apply.add_members() = registrationWithChannels(
+      "r1", "/test/r1",
+      {"state.velocity", "state.mocap.speed", "state.flight",
+       "state.controller", "command.velocity", "state.custom_unknown"});
+  ASSERT_TRUE(client_->apply(apply).status.ok());
+  auto r1 = robot("r1");
+
+  r1->seedOnDemand("state.flight", 1, 100LL, 50LL, "{\"armed\":false}");
+  Client::Watch watch(*client_, milliseconds(20000),
+                      Client::Watch::broadSelection());
+  ASSERT_TRUE(watch.wait([](const wire::SubscribeStatusResponse &frame) {
+    for (const auto &member : frame.members())
+      for (const auto &msg : member.messages())
+        if (msg.channel_id() == "state.flight" &&
+            msg.message().sequence() == 1)
+          return true;
+    return false;
+  }));
+
+  // 1. Arm the 400 ms window with coalescable velocity + mocap speed, then
+  // preempt with urgent state.flight and verify all three ship together.
+  const auto before_flight = watch.frames().size();
+  r1->emitSample("state.velocity", 2, 200LL, 150LL, "{\"v\":2}");
+  r1->emitSample("state.mocap.speed", 3, 210LL, 160LL, "{\"s\":3}");
+  std::this_thread::sleep_for(milliseconds(15));
+  EXPECT_EQ(before_flight, watch.frames().size());
+
+  const auto t_flight = Clock::now();
+  r1->emitSample("state.flight", 4, 220LL, 170LL, "{\"armed\":true}");
+  ASSERT_TRUE(watch.waitAfter(
+      before_flight,
+      [](const wire::SubscribeStatusResponse &frame) {
+        return frame.members_size() > 0;
+      },
+      milliseconds(1000)));
+  EXPECT_LT(Clock::now() - t_flight, milliseconds(120));
+
+  const auto frames_after_flight = watch.frames();
+  ASSERT_EQ(before_flight + 1, frames_after_flight.size());
+  std::map<std::string, wire::RobotMessage> piggybacked;
+  for (const auto &msg : frames_after_flight.back().members(0).messages())
+    piggybacked.emplace(msg.channel_id(), msg);
+  ASSERT_EQ(3u, piggybacked.size());
+  EXPECT_EQ(2u, piggybacked["state.velocity"].message().sequence());
+  EXPECT_EQ(200LL,
+            piggybacked["state.velocity"].message().observed_unix_nanos());
+  EXPECT_EQ(3u, piggybacked["state.mocap.speed"].message().sequence());
+  EXPECT_EQ(210LL,
+            piggybacked["state.mocap.speed"].message().observed_unix_nanos());
+  EXPECT_EQ(4u, piggybacked["state.flight"].message().sequence());
+  EXPECT_EQ("{\"armed\":true}",
+            piggybacked["state.flight"].message().payload().value());
+
+  // 2. Sequential state.controller transitions (IDLE -> ACTIVE -> IDLE) flush
+  // immediately without waiting for the 400 ms window.
+  const std::vector<std::pair<std::uint64_t, std::string>> transitions = {
+      {5, "{\"mode\":\"IDLE\"}"},
+      {6, "{\"mode\":\"ACTIVE\"}"},
+      {7, "{\"mode\":\"IDLE\"}"},
+  };
+  for (const auto &step : transitions) {
+    const auto idx = watch.frames().size();
+    const auto t_step = Clock::now();
+    r1->emitSample("state.controller", step.first,
+                   static_cast<std::int64_t>(step.first * 1000),
+                   static_cast<std::int64_t>(step.first * 1000 - 10),
+                   step.second);
+    ASSERT_TRUE(watch.waitAfter(
+        idx,
+        [&](const wire::SubscribeStatusResponse &frame) {
+          for (const auto &member : frame.members())
+            for (const auto &msg : member.messages())
+              if (msg.channel_id() == "state.controller" &&
+                  msg.message().sequence() == step.first &&
+                  msg.message().payload().value() == step.second)
+                return true;
+          return false;
+        },
+        milliseconds(1000)));
+    EXPECT_LT(Clock::now() - t_step, milliseconds(120));
+  }
+
+  // 3. command.velocity and unknown channels default to urgent (0 ms) and
+  // piggyback pending continuous channels.
+  for (const auto &urgent_case :
+       std::vector<std::tuple<std::uint64_t, std::string, std::uint64_t>>{
+           {8, "command.velocity", 9},
+           {10, "state.custom_unknown", 11}}) {
+    const auto vel_seq = std::get<0>(urgent_case);
+    const auto &urgent_ch = std::get<1>(urgent_case);
+    const auto urgent_seq = std::get<2>(urgent_case);
+    const auto idx = watch.frames().size();
+    r1->emitSample("state.velocity", vel_seq,
+                   5000LL + static_cast<int>(vel_seq), 4000LL, "{\"v\":1}");
+    std::this_thread::sleep_for(milliseconds(15));
+    EXPECT_EQ(idx, watch.frames().size());
+    const auto t_urgent = Clock::now();
+    r1->emitSample(urgent_ch, urgent_seq, 6000LL + static_cast<int>(urgent_seq),
+                   5000LL, "{\"u\":1}");
+    ASSERT_TRUE(watch.waitAfter(
+        idx,
+        [&](const wire::SubscribeStatusResponse &frame) {
+          bool saw_vel = false, saw_urgent = false;
+          for (const auto &member : frame.members())
+            for (const auto &msg : member.messages()) {
+              if (msg.channel_id() == "state.velocity" &&
+                  msg.message().sequence() == vel_seq)
+                saw_vel = true;
+              if (msg.channel_id() == urgent_ch &&
+                  msg.message().sequence() == urgent_seq)
+                saw_urgent = true;
+            }
+          return saw_vel && saw_urgent;
+        },
+        milliseconds(1000)))
+        << urgent_ch;
+    EXPECT_LT(Clock::now() - t_urgent, milliseconds(120)) << urgent_ch;
+  }
+}
+
+TEST_F(ServerStatusCoalescing,
+       FiniteRpcDeadlineBypassesCoalesceWaitAndDeliversPendingDelta) {
+  // Coalesce window (400 ms) exceeds remaining RPC lifetime (~35 ms): the
+  // pending delta must bypass coalescing and flush before DEADLINE_EXCEEDED.
+  startManualReady(milliseconds(400));
+  wire::ApplyMembersRequest apply;
+  *apply.add_members() =
+      registrationWithChannels("r1", "/test/r1", {"state.velocity"});
+  ASSERT_TRUE(client_->apply(apply).status.ok());
+  auto r1 = robot("r1");
+
+  r1->seedOnDemand("state.velocity", 1, 1000LL, 900LL, "{\"vx\":1}");
+  const auto rpc_start = Clock::now();
+  Client::Watch watch(*client_, milliseconds(220),
+                      Client::Watch::broadSelection());
+  ASSERT_TRUE(watch.wait([](const wire::SubscribeStatusResponse &frame) {
+    for (const auto &member : frame.members())
+      for (const auto &msg : member.messages())
+        if (msg.channel_id() == "state.velocity" &&
+            msg.message().sequence() == 1)
+          return true;
+    return false;
+  }));
+
+  // Wait until ~35 ms remain before the 220 ms finite RPC deadline, then emit
+  // a lone coalescable sample.
+  std::this_thread::sleep_until(rpc_start + milliseconds(185));
+  r1->emitSample("state.velocity", 2, 2000LL, 1900LL, "{\"vx\":9.5}");
+
+  ASSERT_TRUE(watch.waitFinished(milliseconds(1000)));
+  bool delivered_second = false;
+  for (const auto &frame : watch.frames())
+    for (const auto &member : frame.members())
+      for (const auto &msg : member.messages())
+        if (msg.channel_id() == "state.velocity" &&
+            msg.message().sequence() == 2 &&
+            msg.message().observed_unix_nanos() == 2000LL &&
+            msg.message().payload().value() == "{\"vx\":9.5}")
+          delivered_second = true;
+  EXPECT_TRUE(delivered_second)
+      << "pending delta arriving near a finite RPC deadline was dropped";
+}
+
+TEST_F(ServerStatusCoalescing,
+       SelectionUpdateAndMemberRemovalPreemptActiveCoalesceWindow) {
+  startManualReady(milliseconds(400));
+  const auto described = client_->describe();
+  ASSERT_TRUE(described.status.ok());
+
+  wire::ApplyMembersRequest apply;
+  *apply.add_members() = registrationWithChannels(
+      "r1", "/test/r1", {"state.velocity", "state.mocap.speed"});
+  ASSERT_TRUE(client_->apply(apply).status.ok());
+  auto r1 = robot("r1");
+
+  const std::string grant(32, 'g');
+  wire::InstallControllerRequest install;
+  install.set_process_owner(kTestProcessOwner);
+  install.set_generation(1);
+  install.set_open_id(std::string(16, 'i'));
+  install.set_controller_grant(grant);
+  install.mutable_binding()->set_provider_instance_id(
+      described.response.service_ref().instance_id());
+  install.mutable_binding()->set_core_id("core");
+  install.mutable_binding()->set_core_boot_id("boot");
+  ASSERT_TRUE(client_
+                  ->call<wire::InstallControllerResponse>(
+                      install,
+                      &wire::RobotAdapterServerService::Stub::InstallController)
+                  .status.ok());
+
+  wire::SubscribeStatusRequest control;
+  control.set_control(true);
+  control.mutable_owner()->set_controller_grant(grant);
+  control.mutable_owner()->set_generation(1);
+  control.mutable_owner()->set_open_id(std::string(16, 'c'));
+  Client::Watch required(*client_, milliseconds(20000), control);
+  ASSERT_TRUE(required.wait([](const wire::SubscribeStatusResponse &frame) {
+    return frame.generation() == 1;
+  }));
+
+  r1->seedOnDemand("state.velocity", 1, 1000LL, 900LL, "{\"vx\":0}");
+  wire::SubscribeStatusRequest selection;
+  selection.mutable_owner()->set_controller_grant(grant);
+  selection.mutable_owner()->set_generation(1);
+  selection.mutable_owner()->set_open_id(std::string(16, 's'));
+  auto *member = selection.mutable_selected()->add_members();
+  *member->mutable_identity() = identity("r1");
+  member->add_channel_ids("state.velocity");
+  Client::Watch watch(*client_, milliseconds(0), selection);
+  ASSERT_TRUE(watch.wait([](const wire::SubscribeStatusResponse &frame) {
+    for (const auto &m : frame.members())
+      for (const auto &msg : m.messages())
+        if (msg.channel_id() == "state.velocity" &&
+            msg.message().sequence() == 1)
+          return true;
+    return false;
+  }));
+
+  // Arm the 400 ms coalescing timer with state.velocity seq=2, then call
+  // UpdateStatusSelection mid-window. The RPC must neither block on the timer
+  // nor delay flushing seq=2.
+  const auto before_update = watch.frames().size();
+  r1->emitSample("state.velocity", 2, 2000LL, 1900LL, "{\"vx\":2}");
+  std::this_thread::sleep_for(milliseconds(15));
+  EXPECT_EQ(before_update, watch.frames().size());
+
+  member->add_channel_ids("state.mocap.speed");
+  wire::UpdateStatusSelectionRequest update_request;
+  *update_request.mutable_status() = selection;
+  const auto t_update = Clock::now();
+  const auto updated = client_->call<wire::UpdateStatusSelectionResponse>(
+      update_request,
+      &wire::RobotAdapterServerService::Stub::UpdateStatusSelection);
+  ASSERT_TRUE(updated.status.ok()) << updated.status.error_message();
+  EXPECT_LT(Clock::now() - t_update, milliseconds(120));
+
+  ASSERT_TRUE(watch.waitAfter(
+      before_update,
+      [](const wire::SubscribeStatusResponse &frame) {
+        for (const auto &m : frame.members())
+          for (const auto &msg : m.messages())
+            if (msg.channel_id() == "state.velocity" &&
+                msg.message().sequence() == 2)
+              return true;
+        return false;
+      },
+      milliseconds(1000)));
+  EXPECT_LT(Clock::now() - t_update, milliseconds(120));
+
+  // Arm the 400 ms coalescing timer again with state.velocity seq=3, then
+  // remove r1 mid-window and verify the removal tombstone flushes immediately.
+  const auto before_remove = watch.frames().size();
+  r1->emitSample("state.velocity", 3, 3000LL, 2900LL, "{\"vx\":3}");
+  std::this_thread::sleep_for(milliseconds(15));
+  EXPECT_EQ(before_remove, watch.frames().size());
+
+  wire::RemoveMembersRequest removal;
+  *removal.add_members() = identity("r1");
+  const auto t_remove = Clock::now();
+  ASSERT_TRUE(client_->remove(removal).status.ok());
+  ASSERT_TRUE(watch.waitAfter(
+      before_remove,
+      [](const wire::SubscribeStatusResponse &frame) {
+        for (const auto &m : frame.members())
+          if (m.identity().robot_id() == "r1" && m.removed())
+            return true;
+        return false;
+      },
+      milliseconds(1000)));
+  EXPECT_LT(Clock::now() - t_remove, milliseconds(120));
+}
+
+TEST_F(ServerStatusCoalescing, QuietStreamDoesZeroIdleWrites) {
+  startManualReady(milliseconds(50));
+  wire::ApplyMembersRequest apply;
+  *apply.add_members() =
+      registrationWithChannels("r1", "/test/r1", {"state.velocity"});
+  ASSERT_TRUE(client_->apply(apply).status.ok());
+  auto r1 = robot("r1");
+
+  r1->seedOnDemand("state.velocity", 1, 1000LL, 900LL, "{\"vx\":1}");
+  Client::Watch watch(*client_, milliseconds(20000),
+                      Client::Watch::broadSelection());
+  ASSERT_TRUE(watch.wait([](const wire::SubscribeStatusResponse &frame) {
+    return frame.members_size() == 1 && frame.members(0).messages_size() == 1;
+  }));
+  // Let the initial write finish updating server counters, then stay silent for
+  // > 4x the coalesce window and confirm zero idle snapshots or writes.
+  std::this_thread::sleep_for(milliseconds(30));
+  const auto work_before = server_->SnapshotStatusWork();
+  const auto frames_before = watch.frames().size();
+  std::this_thread::sleep_for(milliseconds(220));
+  const auto work_after = server_->SnapshotStatusWork();
+  EXPECT_EQ(frames_before, watch.frames().size());
+  EXPECT_EQ(work_before.snapshots, work_after.snapshots);
+  EXPECT_EQ(work_before.writes_started, work_after.writes_started);
+  EXPECT_EQ(work_before.protobuf_bytes, work_after.protobuf_bytes);
+}
+
+TEST_F(ServerStatusCoalescing, CancelMidCoalesceWindowJoinsImmediately) {
+  startManualReady(milliseconds(500));
+  wire::ApplyMembersRequest apply;
+  *apply.add_members() =
+      registrationWithChannels("r1", "/test/r1", {"state.velocity"});
+  ASSERT_TRUE(client_->apply(apply).status.ok());
+  auto r1 = robot("r1");
+
+  r1->seedOnDemand("state.velocity", 1, 1000LL, 900LL, "{\"vx\":1}");
+  Client::Watch watch(*client_, milliseconds(20000),
+                      Client::Watch::broadSelection());
+  ASSERT_TRUE(watch.wait([](const wire::SubscribeStatusResponse &frame) {
+    return frame.members_size() == 1 && frame.members(0).messages_size() == 1;
+  }));
+
+  // Arm the 500 ms coalescing timer and let the stream park inside wait_until.
+  r1->emitSample("state.velocity", 2, 2000LL, 1900LL, "{\"vx\":2}");
+  std::this_thread::sleep_for(milliseconds(20));
+
+  const auto joined_before = server_->SnapshotStatusWork().subscribers_joined;
+  const auto t_cancel = Clock::now();
+  watch.cancel();
+  ASSERT_TRUE(watch.waitFinished(milliseconds(500)));
+  const auto join_deadline = Clock::now() + milliseconds(500);
+  while (Clock::now() < join_deadline &&
+         server_->SnapshotStatusWork().subscribers_joined == joined_before)
+    std::this_thread::sleep_for(milliseconds(2));
+  EXPECT_GT(server_->SnapshotStatusWork().subscribers_joined, joined_before);
+  EXPECT_LT(Clock::now() - t_cancel, milliseconds(200));
+}
+
+TEST_F(ServerStatusCoalescing,
+       CoalescedContinuousChannelsExceedingFrameLimitSplitCleanlyWithoutLoss) {
+  startManualReady(milliseconds(60));
+  const auto frame_limit = xgc2::xrpc::GrpcLimits{}.response_bytes;
+  const std::vector<std::string> channels = {
+      "state.velocity",           "state.mocap.velocity",
+      "state.mocap.speed",        "state.mocap.acceleration",
+      "vrpn.velocity",            "vrpn.speed",
+      "vrpn.acceleration"};
+  wire::ApplyMembersRequest apply;
+  const std::vector<std::string> robot_ids = {"r1", "r2", "r3", "r4", "r5"};
+  for (const auto &id : robot_ids)
+    *apply.add_members() =
+        registrationWithChannels(id, "/test/" + id, channels);
+  ASSERT_TRUE(client_->apply(apply).status.ok());
+
+  // Seed one tiny baseline message so the initial snapshot completes before we
+  // burst 35 large continuous updates inside one coalescing window.
+  robot("r1")->seedOnDemand("state.velocity", 1, 100LL, 50LL, "{\"seed\":true}");
+  Client::Watch watch(*client_, milliseconds(20000),
+                      Client::Watch::broadSelection());
+  ASSERT_TRUE(watch.wait([](const wire::SubscribeStatusResponse &frame) {
+    return frame.members_size() == 1 && frame.members(0).messages_size() == 1;
+  }));
+
+  const auto frames_before = watch.frames().size();
+  const auto work_before = server_->SnapshotStatusWork();
+  // 35 samples * 48 KiB = ~1.68 MiB > 1 MiB response_bytes, each < 64 KiB cap.
+  const std::string large_payload =
+      "{\"blob\":\"" + std::string(48000, 'a') + "\"}";
+  ASSERT_GT(robot_ids.size() * channels.size() * large_payload.size(),
+            frame_limit);
+
+  std::uint64_t seq = 100;
+  std::set<std::pair<std::string, std::string>> expected;
+  for (const auto &id : robot_ids) {
+    auto member = robot(id);
+    for (const auto &ch : channels) {
+      ++seq;
+      member->emitSample(ch, seq, static_cast<std::int64_t>(seq * 1000),
+                         static_cast<std::int64_t>(seq * 1000 - 5),
+                         large_payload);
+      expected.emplace(id, ch);
+    }
+  }
+
+  const auto wait_deadline = Clock::now() + milliseconds(3000);
+  std::set<std::pair<std::string, std::string>> seen;
+  while (Clock::now() < wait_deadline) {
+    seen.clear();
+    const auto all = watch.frames();
+    for (std::size_t i = frames_before; i < all.size(); ++i)
+      for (const auto &member : all[i].members())
+        for (const auto &msg : member.messages())
+          if (msg.message().sequence() > 100)
+            seen.emplace(member.identity().robot_id(), msg.channel_id());
+    if (seen.size() == expected.size())
+      break;
+    std::this_thread::sleep_for(milliseconds(5));
+  }
+  ASSERT_EQ(expected.size(), seen.size());
+
+  const auto all_frames = watch.frames();
+  ASSERT_GE(all_frames.size() - frames_before, 2u)
+      << "coalesced burst exceeding response_bytes must split across frames";
+  std::set<std::pair<std::string, std::string>> delivered;
+  for (std::size_t i = frames_before; i < all_frames.size(); ++i) {
+    EXPECT_LE(all_frames[i].ByteSizeLong(), frame_limit);
+    for (const auto &member : all_frames[i].members()) {
+      for (const auto &msg : member.messages()) {
+        EXPECT_EQ(large_payload.size(),
+                  msg.message().payload().value().size());
+        delivered.emplace(member.identity().robot_id(), msg.channel_id());
+      }
+    }
+  }
+  EXPECT_EQ(expected, delivered);
+  const auto work_after = server_->SnapshotStatusWork();
+  EXPECT_GE(work_after.writes_started - work_before.writes_started, 2u);
+  // All 35 continuous emissions coalesced into far fewer snapshots than 35.
+  EXPECT_LE(work_after.snapshots - work_before.snapshots, 2u);
 }
 
 } // namespace

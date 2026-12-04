@@ -232,6 +232,9 @@ public:
   // Asks Run() to drain and return. Safe from a signal handler.
   void RequestStop() noexcept;
   StatusWork SnapshotStatusWork() const noexcept;
+  // Overrides the default 50 ms continuous-channel status coalescing window
+  // without altering ServerTimings ABI layout (zero disables coalescing).
+  void SetStatusCoalesceWindowForTesting(std::chrono::milliseconds window) noexcept;
 
 private:
   class Impl;

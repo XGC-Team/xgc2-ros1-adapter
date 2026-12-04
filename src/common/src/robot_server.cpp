@@ -26,6 +26,7 @@
 #include <openssl/crypto.h>
 #include <poll.h>
 #include <set>
+#include <string_view>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <thread>
@@ -128,6 +129,22 @@ struct BoundedWaiter {
       count->fetch_sub(1);
   }
 };
+bool isCoalescableContinuousChannel(std::string_view channel_id) noexcept {
+  // Strictly pure-continuous display-only kinematic channels (<= 10 Hz across
+  // all profiles/ros1/*.yaml, zero readiness/predicate gates, zero discrete
+  // status/validity fields). Pose, IMU, localization-error, power, setpoint,
+  // diagnostic, health, flight, controller, chassis, teleop, lifecycle, and
+  // unknown channels remain urgent (0 ms immediate flush) and piggyback any
+  // dirty coalesced channels for free.
+  return channel_id == "state.velocity" ||
+         channel_id == "state.mocap.velocity" ||
+         channel_id == "state.mocap.speed" ||
+         channel_id == "state.mocap.acceleration" ||
+         channel_id == "vrpn.velocity" ||
+         channel_id == "vrpn.speed" ||
+         channel_id == "vrpn.acceleration";
+}
+
 bool validIdentity(const wire::MemberIdentity &id) {
   return ValidRobotIdentity(id.robot_id()) &&
          ValidReferenceId(id.target_id()) &&
@@ -561,6 +578,10 @@ public:
             control_renewal_request_bytes_.load(), control_renewal_response_bytes_.load(),
             blocking_calls_.load(), control_blocking_calls_.load(),
             safety_blocking_calls_.load(), membership_blocking_calls_.load()};
+  }
+  void setStatusCoalesceWindow(Milliseconds window) noexcept {
+    status_coalesce_window_ms_.store(std::max<std::int64_t>(0, window.count()),
+                                     std::memory_order_relaxed);
   }
 
 private:
@@ -1583,6 +1604,8 @@ private:
     std::condition_variable changed;
     std::uint64_t revision = 1;
     std::uint64_t delivered = 0;
+    bool urgent = true;
+    Steady::time_point coalesce_deadline = Steady::time_point::max();
   };
   void reconcileMemberStatus(const std::shared_ptr<Member> &member) {
     std::lock_guard<std::mutex> owner(member->status_mutex);
@@ -2111,6 +2134,8 @@ private:
         }
         call->subscriber->selection = after;
         ++call->subscriber->revision;
+        call->subscriber->urgent = true;
+        call->subscriber->coalesce_deadline = Steady::time_point::max();
         call->subscriber->changed.notify_one();
       }
     }
@@ -2473,13 +2498,22 @@ private:
     if (status_completion_.joinable())
       status_completion_.join();
   }
+  Milliseconds statusCoalesceWindow() const noexcept {
+    return Milliseconds(
+        status_coalesce_window_ms_.load(std::memory_order_relaxed));
+  }
   // Membership changes are relevant to the selected robot even when a newer
   // epoch replaced it. A channel change needs the complete selected identity.
   // The caller holds neither this lock across IO nor a subscriber's state lock.
   void notifyStatus(const wire::MemberIdentity *identity = nullptr,
-                    const std::string *channel = nullptr) {
+                    const std::string *channel = nullptr,
+                    bool urgent = true) {
     if (status_subscribers_.load(std::memory_order_relaxed) == 0)
       return;
+    const auto coalesce_window = statusCoalesceWindow();
+    const bool immediate =
+        urgent || !identity || !channel || coalesce_window == Milliseconds(0);
+    const auto now = immediate ? Steady::time_point{} : Steady::now();
     std::lock_guard<std::mutex> lock(subscribers_mutex_);
     for (const auto &subscriber : subscribers_) {
       bool relevant = !identity || subscriber->selection->all;
@@ -2489,8 +2523,18 @@ private:
                    (!channel || (sameIdentity(selected->second.identity, *identity) &&
                                  selected->second.channels.count(*channel)));
       }
-      if (relevant) {
-        ++subscriber->revision;
+      if (!relevant)
+        continue;
+      ++subscriber->revision;
+      if (immediate) {
+        subscriber->urgent = true;
+        subscriber->coalesce_deadline = Steady::time_point::max();
+        subscriber->changed.notify_one();
+      } else if (!subscriber->urgent &&
+                 subscriber->coalesce_deadline == Steady::time_point::max()) {
+        // Non-sliding coalesce window anchored at the first dirty continuous
+        // sample since the last flush.
+        subscriber->coalesce_deadline = now + coalesce_window;
         subscriber->changed.notify_one();
       }
     }
@@ -2499,8 +2543,14 @@ private:
     std::unique_lock<std::mutex> lock(subscribers_mutex_);
     std::vector<std::pair<std::shared_ptr<Subscriber>, std::uint64_t>> targets;
     targets.reserve(subscribers_.size());
-    for (const auto &subscriber : subscribers_)
+    for (const auto &subscriber : subscribers_) {
       targets.emplace_back(subscriber, subscriber->revision);
+      if (subscriber->delivered < subscriber->revision) {
+        subscriber->urgent = true;
+        subscriber->coalesce_deadline = Steady::time_point::max();
+        subscriber->changed.notify_one();
+      }
+    }
     subscribers_changed_.wait_for(lock, budget, [&] {
       for (const auto &target : targets)
         if (std::find(subscribers_.begin(), subscribers_.end(), target.first) !=
@@ -2584,16 +2634,48 @@ private:
       std::shared_ptr<const StatusSelection> selected;
       {
         std::unique_lock<std::mutex> lock(subscribers_mutex_);
-        if (subscriber->revision == observed) {
+        bool ready = false;
+        for (;;) {
+          const auto now = Steady::now();
+          if (shutdown_ || call.cancelled.load(std::memory_order_acquire) ||
+              now >= deadline)
+            break;
+          if (subscriber->revision != observed) {
+            const auto coalesce_window = statusCoalesceWindow();
+            if (subscriber->coalesce_deadline == Steady::time_point::max() &&
+                coalesce_window > Milliseconds(0))
+              subscriber->coalesce_deadline = now + coalesce_window;
+            // Bypass coalescing if this is the initial snapshot, marked urgent,
+            // coalescing is disabled, the window has elapsed, or a finite RPC
+            // deadline would expire before the coalesce deadline.
+            if (observed == 0 || subscriber->urgent ||
+                coalesce_window == Milliseconds(0) ||
+                now >= subscriber->coalesce_deadline ||
+                (deadline != Steady::time_point::max() &&
+                 subscriber->coalesce_deadline >= deadline)) {
+              ready = true;
+              break;
+            }
+            const auto wake_at = subscriber->coalesce_deadline;
+            subscriber->changed.wait_until(lock, wake_at, [&] {
+              return shutdown_ ||
+                     call.cancelled.load(std::memory_order_acquire) ||
+                     subscriber->urgent;
+            });
+            continue;
+          }
           const auto changed = [&] {
-            return shutdown_ || call.cancelled.load(std::memory_order_acquire) ||
+            return shutdown_ ||
+                   call.cancelled.load(std::memory_order_acquire) ||
                    subscriber->revision != observed;
           };
-          if (deadline == Steady::time_point::max()) subscriber->changed.wait(lock, changed);
-          else subscriber->changed.wait_until(lock, deadline, changed);
-          if (subscriber->revision == observed)
-            continue;
+          if (deadline == Steady::time_point::max())
+            subscriber->changed.wait(lock, changed);
+          else
+            subscriber->changed.wait_until(lock, deadline, changed);
         }
+        if (!ready)
+          break;
       }
       // Serialize the stream's delivered facts with the same owner update.
       // A removed channel is forgotten before an immediately following re-add.
@@ -2602,6 +2684,8 @@ private:
         std::lock_guard<std::mutex> lock(subscribers_mutex_);
         observed = subscriber->revision;
         selected = subscriber->selection;
+        subscriber->urgent = false;
+        subscriber->coalesce_deadline = Steady::time_point::max();
       }
       status_snapshots_.fetch_add(1, std::memory_order_relaxed);
       std::map<std::string, std::shared_ptr<Member>> members;
@@ -2834,7 +2918,8 @@ private:
                   slot.first = ++member->state_version;
                   slot.second = std::move(message);
                 }
-                notifyStatus(&member->identity, &channel);
+                notifyStatus(&member->identity, &channel,
+                             !isCoalescableContinuousChannel(channel));
               },
               &error);
           if (budget->failed() && error.empty())
@@ -3086,6 +3171,7 @@ private:
       status_subscribers_joined_{0}, control_renewals_{0},
       control_renewal_rejections_{0}, control_renewal_request_bytes_{0},
       control_renewal_response_bytes_{0};
+  std::atomic<std::int64_t> status_coalesce_window_ms_{50};
 
   std::mutex table_mutex_, jobs_mutex_, command_mutex_;
   std::map<std::string, std::shared_ptr<Member>> members_;
@@ -3115,6 +3201,10 @@ RobotServer::~RobotServer() = default;
 int RobotServer::Run() { return impl_->Run(); }
 void RobotServer::RequestStop() noexcept { impl_->requestSignalStop(); }
 StatusWork RobotServer::SnapshotStatusWork() const noexcept { return impl_->statusWork(); }
+void RobotServer::SetStatusCoalesceWindowForTesting(
+    std::chrono::milliseconds window) noexcept {
+  impl_->setStatusCoalesceWindow(window);
+}
 
 operation::OperationEvent
 CommandError(const operation::OperationRequest &request,
