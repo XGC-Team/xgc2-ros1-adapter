@@ -77,10 +77,13 @@ interpolated local position at `mocap_stamp - localization_delay_ms`. The physic
 VRPN profile baseline is 50 ms; Gazebo is 0 ms. Set the optional binding explicitly
 for a different calibrated chain or a source stamp that already denotes capture
 time. This changes only the statistic, never the forwarded vision stamp. Inputs
-must share a clock and frame; missing history, gaps over 100 ms, invalid samples
-and time/frame resets do not produce an extrapolated error. Snapshots retain the
-computed pair and its sample time. This comparison is consistency, not independent
-absolute accuracy.
+must share a clock and coordinate system. For onboard physical Zenoh localization
+with vision forwarding enabled, the diagnostic accepts the MAVROS local ENU
+`map` label and the projected vision ENU `world` label for that same coordinate
+system. Other frame pairs require matching labels. Missing history, gaps over
+100 ms, invalid samples and time/frame resets do not produce an extrapolated
+error. Snapshots retain the computed pair and its sample time. The value
+measures agreement between local estimation and external vision.
 
 ## Build
 

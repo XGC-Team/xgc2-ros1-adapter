@@ -18,8 +18,10 @@ public:
     double meters;
   };
 
-  explicit PositionErrorWindow(double delay_seconds = 0.0)
-      : delay_(delay_seconds) {}
+  explicit PositionErrorWindow(double delay_seconds = 0.0,
+                               bool mavros_map_is_vision_world = false)
+      : delay_(delay_seconds),
+        mavros_map_is_vision_world_(mavros_map_is_vision_world) {}
 
   void clear() {
     local_.clear();
@@ -84,6 +86,10 @@ private:
            std::isfinite(pose.pose.position.y) &&
            std::isfinite(pose.pose.position.z);
   }
+  bool sameFrame(const std::string &local, const std::string &mocap) const {
+    return local == mocap ||
+           (mavros_map_is_vision_world_ && local == "map" && mocap == "world");
+  }
   bool match() {
     bool updated = false;
     while (!pending_.empty() && !local_.empty() &&
@@ -95,7 +101,7 @@ private:
           [](const Sample &value, const ros::Time &stamp) {
             return value.stamp < stamp;
           });
-      if (right == local_.end() || right->frame != sample.frame ||
+      if (right == local_.end() || !sameFrame(right->frame, sample.frame) ||
           (right == local_.begin() && right->stamp != sample.stamp))
         continue;
       auto position = right->position;
@@ -104,7 +110,7 @@ private:
         const double gap = (right->stamp - left.stamp).toSec();
         // 100 ms accommodates the configured 15 Hz local-position stream,
         // but does not interpolate across an outage or a reset.
-        if (left.frame != sample.frame || gap <= 0.0 || gap > 0.1)
+        if (left.frame != right->frame || gap <= 0.0 || gap > 0.1)
           continue;
         const double alpha = (sample.stamp - left.stamp).toSec() / gap;
         position.x = left.position.x + alpha * (position.x - left.position.x);
@@ -116,7 +122,7 @@ private:
                      position.y - sample.position.y),
           position.z - sample.position.z);
       if (std::isfinite(distance)) {
-        latest_ = Result{sample.stamp, sample.frame, distance};
+        latest_ = Result{sample.stamp, right->frame, distance};
         updated = true;
       }
     }
@@ -124,6 +130,7 @@ private:
   }
 
   ros::Duration delay_;
+  bool mavros_map_is_vision_world_;
   std::deque<Sample> local_, pending_;
   ros::Time last_mocap_stamp_;
   std::optional<Result> latest_;

@@ -1045,7 +1045,12 @@ RobotRuntime::RobotRuntime(ros::NodeHandle node_handle, std::string robot_id,
       max_vision_attitude_jump_rad_(
           native_profile.max_vision_attitude_jump_rad),
       positioning_health_(positioning_health_config),
-      position_error_(native_profile.localization_delay_seconds),
+      // The onboard physical vision path feeds projected world ENU to PX4.
+      // MAVROS labels its local ENU pose "map". Only ERR uses this frame alias.
+      position_error_(native_profile.localization_delay_seconds,
+                      profile_id_ == "px4-multirotor.physical.vrpn" &&
+                          native_profile.zenoh_localization.enabled &&
+                          native_profile.publish_vision),
       pose_endpoint_(std::move(native_profile.pose_endpoint)),
       velocity_endpoint_(std::move(native_profile.velocity_endpoint)),
       imu_endpoint_(std::move(native_profile.imu_endpoint)),
