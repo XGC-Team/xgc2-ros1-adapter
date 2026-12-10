@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <array>
 #include <cstdint>
@@ -103,7 +104,8 @@ double positionDistanceMeters(const geometry_msgs::Point &left,
                               const geometry_msgs::Point &right);
 std::uint32_t localSetpointValidFields(std::uint16_t type_mask);
 std::uint32_t attitudeSetpointValidFields(std::uint8_t type_mask);
-bool sourceIsFresh(const ros::WallTime &last_seen, const ros::WallTime &now,
+using SteadyTimePoint = std::chrono::steady_clock::time_point;
+bool sourceIsFresh(SteadyTimePoint last_seen, SteadyTimePoint now,
                    double stale_after_seconds);
 bool px4IsOnline(bool state_known, bool state_fresh, bool connected);
 class RobotRuntime : public std::enable_shared_from_this<RobotRuntime> {
@@ -159,8 +161,9 @@ private:
   };
 
   struct SourceTracker {
-    ros::WallTime last_seen;
-    ros::WallTime window_started;
+    SteadyTimePoint last_seen{};
+    SteadyTimePoint window_started{};
+    ros::WallTime last_observed_wall;
     std::uint64_t source_samples = 0;
     std::uint64_t output_samples = 0;
     std::uint64_t dropped_samples = 0;
@@ -190,7 +193,7 @@ private:
   void endStatusUpdate();
 
   bool shouldEmitLocked(const std::string &channel_id,
-                        const ros::WallTime &now);
+                        SteadyTimePoint now);
   xgc::robot::v1::RobotMessage
   makeEnvelopeLocked(const std::string &channel_id,
                      const ros::Time &source_stamp,
@@ -200,20 +203,20 @@ private:
   void ensureSourceLocked(const std::string &channel_id,
                           double stale_after_seconds);
   void recordSourceLocked(const std::string &channel_id,
-                          const ros::WallTime &now);
+                          SteadyTimePoint now);
   void recordStateSourceLocked(const std::string &channel_id,
                                bool count_sample);
   void recordOutputLocked(const std::string &channel_id);
   void emitPositionErrorLocked(
-      const ros::Time &source_stamp, const ros::WallTime &now,
+      const ros::Time &source_stamp, SteadyTimePoint now,
       std::vector<xgc::robot::v1::RobotMessage> *messages);
   void setPositioningHealthLocked(
-      const ros::WallTime &now,
+      SteadyTimePoint now,
       xgc::semantic::common::v1::VehicleHealth *payload) const;
   std::uint64_t sourceAgeMillisLocked(const std::string &channel_id,
-                                      const ros::WallTime &now) const;
+                                      SteadyTimePoint now) const;
   const geometry_msgs::Quaternion *
-  onlineFcOrientationLocked(const ros::WallTime &now, bool fc_online) const;
+  onlineFcOrientationLocked(SteadyTimePoint now, bool fc_online) const;
 
   void px4PoseCallback(const geometry_msgs::PoseStamped::ConstPtr &message);
   void mocapPoseCallback(const geometry_msgs::PoseStamped::ConstPtr &message,
@@ -249,17 +252,17 @@ private:
   timesyncStatusCallback(const mavros_msgs::TimesyncStatus::ConstPtr &message);
 
   void
-  emitPx4PeriodicLocked(const ros::WallTime &now,
+  emitPx4PeriodicLocked(SteadyTimePoint now,
                         std::vector<xgc::robot::v1::RobotMessage> *messages);
   void
-  emitStreamHealthLocked(const ros::WallTime &now,
+  emitStreamHealthLocked(SteadyTimePoint now,
                          std::vector<xgc::robot::v1::RobotMessage> *messages);
-  void emitSnapshotLocked(const std::string &channel, const ros::WallTime &now,
+  void emitSnapshotLocked(const std::string &channel, SteadyTimePoint now,
                           std::vector<xgc::robot::v1::RobotMessage> *messages);
   xgc2_ros1_robot_adapter::Px4HealthTruth
-  healthTruthLocked(const ros::WallTime &now) const;
+  healthTruthLocked(SteadyTimePoint now) const;
   xgc::semantic::common::v1::VehicleHealth healthLocked(
-      const ros::WallTime &now,
+      SteadyTimePoint now,
       const xgc2_ros1_robot_adapter::Px4HealthTruth *truth_override =
           nullptr) const;
   void advanceReportedHealthCountersLocked(
@@ -315,7 +318,7 @@ private:
   std::set<std::string> status_demand_;
   std::string forced_channel_;
   std::map<std::string, SourceTracker> sources_;
-  std::map<std::string, ros::WallTime> last_output_;
+  std::map<std::string, SteadyTimePoint> last_output_;
   std::map<std::string, std::uint64_t> sequences_;
 
   mavros_msgs::State mavros_state_;
@@ -329,9 +332,9 @@ private:
   bool has_mavros_estimator_status_ = false;
   bool has_local_setpoint_ = false;
   bool has_attitude_setpoint_ = false;
-  ros::WallTime mavros_state_last_seen_;
-  ros::WallTime mavros_extended_state_last_seen_;
-  ros::WallTime mavros_estimator_status_last_seen_;
+  SteadyTimePoint mavros_state_last_seen_{};
+  SteadyTimePoint mavros_extended_state_last_seen_{};
+  SteadyTimePoint mavros_estimator_status_last_seen_{};
   geometry_msgs::PoseStamped::ConstPtr latest_pose_, latest_mocap_pose_;
   xgc::v1::TimePoint latest_mocap_pose_source_time_;
   bool has_mocap_pose_source_time_ = false;

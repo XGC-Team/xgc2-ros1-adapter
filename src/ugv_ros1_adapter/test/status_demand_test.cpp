@@ -184,7 +184,7 @@ public:
   }
   void periodic() { runtime_->emitPeriodic(); }
   void periodicAcrossFirstSource() {
-    std::promise<ros::WallTime> captured;
+    std::promise<SteadyTimePoint> captured;
     auto captured_future = captured.get_future();
     std::unique_lock<std::mutex> lock(runtime_->mutex_);
     auto &source = runtime_->sources_.at("state.imu");
@@ -193,13 +193,13 @@ public:
     source.stale_after_seconds = stale_after;
     runtime_->last_output_.erase("diagnostic.stream-health");
     std::thread periodic([&] {
-      const auto now = ros::WallTime::now();
+      const auto now = std::chrono::steady_clock::now();
       captured.set_value(now);
       runtime_->emitPeriodic();
     });
     const auto before = captured_future.get();
-    auto observed = ros::WallTime::now();
-    while (observed <= before) observed = ros::WallTime::now();
+    auto observed = std::chrono::steady_clock::now();
+    while (observed <= before) observed = std::chrono::steady_clock::now();
     runtime_->recordSourceLocked("state.imu", observed);
     lock.unlock();
     periodic.join();
@@ -215,7 +215,7 @@ public:
   }
   std::uint64_t rawObserved(const std::string &channel) {
     std::lock_guard<std::mutex> lock(runtime_->mutex_);
-    return runtime_->sources_.at(channel).last_seen.toNSec();
+    return runtime_->sources_.at(channel).last_observed_wall.toNSec();
   }
   std::vector<xgc::robot::v1::RobotMessage> messages() {
     std::lock_guard<std::mutex> lock(mutex_);

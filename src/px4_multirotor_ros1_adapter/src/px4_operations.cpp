@@ -166,14 +166,16 @@ OperationResult interpretForceDisarmResponse(
                              "autopilot rejected force-disarm command");
 }
 
-Px4RebootReadiness evaluatePx4RebootReadiness(const Px4StateSnapshot &state,
-                                              const ros::WallTime &now,
-                                              double state_timeout_seconds) {
-  if (!state.known || state.observed_at.isZero())
+Px4RebootReadiness evaluatePx4RebootReadiness(
+    const Px4StateSnapshot &state, std::chrono::steady_clock::time_point now,
+    double state_timeout_seconds) {
+  if (!state.known ||
+      state.observed_at == std::chrono::steady_clock::time_point{})
     return Px4RebootReadiness::kStateUnknown;
   if (!std::isfinite(state_timeout_seconds) || state_timeout_seconds <= 0.0 ||
       now < state.observed_at ||
-      (now - state.observed_at).toSec() > state_timeout_seconds) {
+      std::chrono::duration<double>(now - state.observed_at).count() >
+          state_timeout_seconds) {
     return Px4RebootReadiness::kStateStale;
   }
   if (!state.connected)

@@ -50,6 +50,20 @@ TEST(LocalizationProjection, RejectsMalformedCalibrationBeforeAnyPose) {
   EXPECT_TRUE(parseLocalizationExtrinsic({{"mocap_marker_from_body",
     "{\"translation\":[0.1,0.2,0.3],\"rotation\":[0,0,0,1]}"}}, &config, &error));
   EXPECT_TRUE(config.has_extrinsic);
+
+  // Accepts quaternion norms within 5%, normalizes to unit length, and ignores extra metadata keys.
+  LocalizationProjectionConfig relaxed;
+  EXPECT_TRUE(parseLocalizationExtrinsic({{"mocap_marker_from_body",
+    "{\"translation\":[0.1,0.2,0.3],\"rotation\":[0,0,0,1.04],\"frame\":\"body\",\"note\":\"rounded\"}"}},
+    &relaxed, &error));
+  EXPECT_TRUE(relaxed.has_extrinsic);
+  EXPECT_NEAR(relaxed.marker_from_body_rotation[3], 1.0, 1e-12);
+
+  LocalizationProjectionConfig out_of_range;
+  EXPECT_FALSE(parseLocalizationExtrinsic({{"mocap_marker_from_body",
+    "{\"translation\":[0.1,0.2,0.3],\"rotation\":[0,0,0,1.06]}"}},
+    &out_of_range, &error));
+  EXPECT_FALSE(out_of_range.has_extrinsic);
 }
 
 TEST(LocalizationProjection, AppliesOnlyXYZAndPreservesTheSourceFact) {

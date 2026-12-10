@@ -52,22 +52,26 @@ TEST(Px4OperationPolicy, AllowsOnlyTheProfileModeAllowlist) {
 }
 
 TEST(Px4RebootSafety, RequiresKnownFreshConnectedDisarmedState) {
-  const ros::WallTime now(100u, 0u);
+  using Steady = std::chrono::steady_clock::time_point;
+  const Steady now(std::chrono::seconds(100));
   Px4StateSnapshot state;
 
+  EXPECT_DOUBLE_EQ(3.0, kDefaultPx4StateTimeoutSeconds);
   EXPECT_EQ(Px4RebootReadiness::kStateUnknown,
             evaluatePx4RebootReadiness(state, now));
 
   state.known = true;
-  state.observed_at = ros::WallTime(99u, 0u);
+  state.observed_at = Steady(std::chrono::seconds(97));
   state.connected = true;
   EXPECT_EQ(Px4RebootReadiness::kReady, evaluatePx4RebootReadiness(state, now));
 
-  state.observed_at = ros::WallTime(98u, 999999999u);
+  state.observed_at =
+      Steady(std::chrono::seconds(97) - std::chrono::nanoseconds(1));
   EXPECT_EQ(Px4RebootReadiness::kStateStale,
             evaluatePx4RebootReadiness(state, now));
 
-  state.observed_at = ros::WallTime(99u, 500000000u);
+  state.observed_at =
+      Steady(std::chrono::seconds(99) + std::chrono::milliseconds(500));
   state.connected = false;
   EXPECT_EQ(Px4RebootReadiness::kDisconnected,
             evaluatePx4RebootReadiness(state, now));

@@ -65,19 +65,20 @@ bool parseLocalizationExtrinsic(
     return true;
   try {
     const auto value = nlohmann::json::parse(found->second);
-    if (!value.is_object() || value.size() != 2u ||
+    if (!value.is_object() ||
         !value.at("translation").is_array() || value.at("translation").size() != 3u ||
         !value.at("rotation").is_array() || value.at("rotation").size() != 4u)
       throw std::invalid_argument("invalid SE3");
     auto candidate = *output;
     candidate.marker_from_body_translation = value.at("translation").get<std::array<double, 3>>();
     candidate.marker_from_body_rotation = value.at("rotation").get<std::array<double, 4>>();
-    for (const auto v : candidate.marker_from_body_translation)
-      if (!finite(v)) throw std::invalid_argument("invalid translation");
     double norm = 0.0;
-    for (const auto v : candidate.marker_from_body_rotation) norm += v * v;
-    if (!finite(norm) || std::abs(norm - 1.0) > 1e-6)
+    if (!validZenohPoseValues(candidate.marker_from_body_translation.data(),
+                              candidate.marker_from_body_rotation.data(),
+                              &norm))
       throw std::invalid_argument("invalid quaternion");
+    for (auto &v : candidate.marker_from_body_rotation)
+      v /= norm;
     candidate.has_extrinsic = true;
     *output = candidate;
     return true;

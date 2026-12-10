@@ -130,7 +130,7 @@ public:
       if (!reboot.ParseFromString(request.input().value())) error = "AutopilotRebootRequest malformed";
       else {
         Px4StateSnapshot snapshot; { std::lock_guard<std::mutex> lock(state->mutex); snapshot = state->snapshot; }
-        const auto ready = evaluatePx4RebootReadiness(snapshot, ros::WallTime::now(), profile.reboot_state_timeout_seconds);
+        const auto ready = evaluatePx4RebootReadiness(snapshot, std::chrono::steady_clock::now(), profile.reboot_state_timeout_seconds);
         if (ready != Px4RebootReadiness::kReady) {
           complete(shared::CommandError(request, ready == Px4RebootReadiness::kArmed ? wire::ERROR_CLASS_REJECTED : wire::ERROR_CLASS_TRANSIENT,
                                         "px4-not-ready", px4RebootReadinessDetail(ready))); return 0;
@@ -178,7 +178,7 @@ std::shared_ptr<shared::NativeRobot> CreatePx4NativeRobot(shared::RosNode &ros_n
       [state](const mavros_msgs::State::ConstPtr &message) {
         std::lock_guard<std::mutex> lock(state->mutex);
         state->snapshot.known = true; state->snapshot.connected = message->connected; state->snapshot.armed = message->armed;
-        state->snapshot.observed_at = ros::WallTime::now();
+        state->snapshot.observed_at = std::chrono::steady_clock::now();
       }, ros::VoidConstPtr(), ros::TransportHints().tcpNoDelay());
     if (!native->state_subscriber) { *error = "PX4 state subscription failed"; return nullptr; }
   }

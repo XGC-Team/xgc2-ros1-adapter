@@ -392,7 +392,7 @@ channels:
     require_state_fresh: true
     require_connected: true
     require_disarmed: true
-    state_timeout_ms: 1000
+    state_timeout_ms: 3000
     timeout_ms: 5000
 - id: operation.force-disarm
   kind: operation

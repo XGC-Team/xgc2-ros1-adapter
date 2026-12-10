@@ -477,7 +477,7 @@ TEST(InstalledProfile, BuildsEveryNativeEndpointAndPolicyFromTheDescriptor) {
   EXPECT_EQ("/uav1/custom/statustext", native.controller_status_endpoint);
   EXPECT_DOUBLE_EQ(0.5, native.offboard_source_timeout_seconds);
   EXPECT_DOUBLE_EQ(2.5, native.offboard_minimum_rate_hz);
-  EXPECT_DOUBLE_EQ(1.0, native.reboot_state_timeout_seconds);
+  EXPECT_DOUBLE_EQ(3.0, native.reboot_state_timeout_seconds);
   EXPECT_DOUBLE_EQ(5.0, native.maximum_operation_timeout_seconds);
   EXPECT_TRUE(native.publish_vision);
   EXPECT_EQ(
@@ -522,12 +522,15 @@ TEST(Freshness, AppliesThePx4PoseBoundary) {
       InstalledContract().channelMetadata(InstalledContract().primaryProfile().profile_id, "state.pose", &pose));
   const double stale_after_seconds =
       static_cast<double>(pose.stale_after_millis) / 1000.0;
-  const ros::WallTime now(10, 0);
-  EXPECT_FALSE(sourceIsFresh(ros::WallTime(), now, stale_after_seconds));
-  EXPECT_FALSE(sourceIsFresh(ros::WallTime(11, 0), now, stale_after_seconds));
-  EXPECT_TRUE(sourceIsFresh(ros::WallTime(9, 0), now, stale_after_seconds));
-  EXPECT_FALSE(
-      sourceIsFresh(ros::WallTime(8, 999999999), now, stale_after_seconds));
+  const SteadyTimePoint now(std::chrono::seconds(10));
+  EXPECT_FALSE(sourceIsFresh(SteadyTimePoint{}, now, stale_after_seconds));
+  EXPECT_FALSE(sourceIsFresh(SteadyTimePoint(std::chrono::seconds(11)), now,
+                             stale_after_seconds));
+  EXPECT_TRUE(sourceIsFresh(SteadyTimePoint(std::chrono::seconds(9)), now,
+                            stale_after_seconds));
+  EXPECT_FALSE(sourceIsFresh(
+      SteadyTimePoint(std::chrono::seconds(9) - std::chrono::nanoseconds(1)),
+      now, stale_after_seconds));
 }
 
 TEST(OnlineProjection, RequiresFreshConnectedMavrosState) {

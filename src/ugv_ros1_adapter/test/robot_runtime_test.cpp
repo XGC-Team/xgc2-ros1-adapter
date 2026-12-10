@@ -269,18 +269,19 @@ TEST_P(EveryUgv, FailedPublicationDoesNotCommitTheNewIntent) {
 }
 
 TEST_P(EveryUgv, FreshnessFollowsTheDeclaredBoundaryOfTheProfile) {
-  const ros::WallTime now(10, 0);
+  const SteadyTimePoint now(std::chrono::seconds(10));
   contract::ChannelMetadata position{};
   ASSERT_TRUE(variant().contract.channelMetadata(physicalProfile(variant()),
                                                  "vrpn.position", &position));
   const double stale_after_seconds =
       static_cast<double>(position.stale_after_millis) / 1000.0;
-  const ros::WallTime freshness_boundary =
-      now - ros::WallDuration(stale_after_seconds);
-  EXPECT_FALSE(sourceIsFresh(ros::WallTime(), now, stale_after_seconds));
+  const SteadyTimePoint freshness_boundary =
+      now - std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(stale_after_seconds));
+  EXPECT_FALSE(sourceIsFresh(SteadyTimePoint{}, now, stale_after_seconds));
   EXPECT_TRUE(sourceIsFresh(freshness_boundary, now, stale_after_seconds));
-  EXPECT_FALSE(sourceIsFresh(freshness_boundary - ros::WallDuration(0, 1), now,
-                             stale_after_seconds));
+  EXPECT_FALSE(sourceIsFresh(freshness_boundary - std::chrono::nanoseconds(1),
+                             now, stale_after_seconds));
 }
 
 TEST(StreamRateEstimate, RetainsCredibleRatesAcrossFreshEmptyWindows) {

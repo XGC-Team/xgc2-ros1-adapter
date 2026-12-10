@@ -20,6 +20,11 @@
 
 namespace xgc_ugv_ros1_adapter {
 
+SteadyTimePoint steadyAt(std::int64_t sec, std::int64_t nsec = 0) {
+  return SteadyTimePoint(std::chrono::seconds(sec) +
+                         std::chrono::nanoseconds(nsec));
+}
+
 class ResetObservationHarness {
 public:
   ResetObservationHarness() {
@@ -59,7 +64,7 @@ public:
   }
 
   void session(std::uint32_t id, std::uint8_t phase, const ros::Time &stamp,
-               const ros::WallTime &now) {
+               SteadyTimePoint now) {
     ugv_reset_msgs::ResetSession message;
     message.session = id;
     message.phase = phase;
@@ -70,7 +75,7 @@ public:
   }
 
   void result(std::uint32_t id, std::uint8_t outcome, std::uint8_t reason,
-              const ros::Time &stamp, const ros::WallTime &now) {
+              const ros::Time &stamp, SteadyTimePoint now) {
     ugv_reset_msgs::ResetResult message;
     message.session = id;
     message.outcome = outcome;
@@ -85,7 +90,7 @@ public:
     takePending();
   }
 
-  void diagnostic(const ros::WallTime &now) {
+  void diagnostic(SteadyTimePoint now) {
     std::vector<xgc::robot::v1::RobotMessage> messages;
     {
       std::lock_guard<std::mutex> lock(runtime_->mutex_);
@@ -101,10 +106,10 @@ public:
     return found == runtime_->sources_.end() ? 0u : found->second.dropped_samples;
   }
 
-  ros::WallTime lastSeen() const {
+  SteadyTimePoint lastSeen() const {
     std::lock_guard<std::mutex> lock(runtime_->mutex_);
     const auto found = runtime_->sources_.find("state.reset");
-    return found == runtime_->sources_.end() ? ros::WallTime() : found->second.last_seen;
+    return found == runtime_->sources_.end() ? SteadyTimePoint{} : found->second.last_seen;
   }
 
   std::vector<xgc::semantic::ground::v1::ResetStatus> statuses() const {
@@ -166,14 +171,14 @@ namespace {
 
 TEST(ResetObservation, TimingContract) {
   ResetObservationHarness harness;
-  const ros::WallTime t0(1000, 0);
+  const SteadyTimePoint t0 = steadyAt(1000, 0);
   const ros::Time session_stamp(10, 0);
   const ros::Time result_stamp(20, 0);
 
   harness.result(1u, ugv_reset_msgs::ResetResult::OUTCOME_STOPPED, 0u,
                  result_stamp, t0);
   EXPECT_TRUE(harness.statuses().empty());
-  EXPECT_TRUE(harness.lastSeen().isZero());
+  EXPECT_EQ(SteadyTimePoint{}, harness.lastSeen());
 
   harness.session(0u, ugv_reset_msgs::ResetSession::PHASE_IDLE, session_stamp, t0);
   harness.result(0u, 0u, 0u, result_stamp, t0);
@@ -190,13 +195,13 @@ TEST(ResetObservation, TimingContract) {
             harness.resetEnvelope(0).message().observed_unix_nanos());
 
   harness.result(1u, ugv_reset_msgs::ResetResult::OUTCOME_STOPPED, 0u,
-                 result_stamp, ros::WallTime(1000, 1000000));
+                 result_stamp, steadyAt(1000, 1000000));
   EXPECT_EQ(1u, harness.statuses().size());
   const auto throttled = harness.dropped();
   EXPECT_EQ(1u, throttled);
 
   harness.session(1u, ugv_reset_msgs::ResetSession::PHASE_IDLE, session_stamp,
-                  ros::WallTime(1000, 2000000));
+                  steadyAt(1000, 2000000));
   auto attached = harness.statuses();
   ASSERT_EQ(2u, attached.size());
   EXPECT_EQ(1u, attached[1].generation());
@@ -212,7 +217,7 @@ TEST(ResetObservation, TimingContract) {
   EXPECT_EQ(throttled, harness.dropped());
 
   harness.session(2u, ugv_reset_msgs::ResetSession::PHASE_REQUESTING,
-                  ros::Time(11, 0), ros::WallTime(1000, 3000000));
+                  ros::Time(11, 0), steadyAt(1000, 3000000));
   auto cleared = harness.statuses();
   ASSERT_EQ(attached.size() + 1u, cleared.size());
   EXPECT_EQ(2u, cleared.back().generation());
@@ -221,7 +226,7 @@ TEST(ResetObservation, TimingContract) {
   EXPECT_EQ(throttled, harness.dropped());
 
   harness.result(2u, ugv_reset_msgs::ResetResult::OUTCOME_REJECTED_NO_COORDINATOR,
-                 0u, result_stamp, ros::WallTime(1000, 8000000));
+                 0u, result_stamp, steadyAt(1000, 8000000));
   auto ordered = harness.statuses();
   ASSERT_EQ(cleared.size() + 1u, ordered.size());
   ASSERT_TRUE(ordered.back().has_result());
@@ -232,31 +237,31 @@ TEST(ResetObservation, TimingContract) {
 
   const auto before_heartbeat = ordered.size();
   harness.session(2u, ugv_reset_msgs::ResetSession::PHASE_REQUESTING,
-                  ros::Time(11, 0), ros::WallTime(1000, 10000000));
+                  ros::Time(11, 0), steadyAt(1000, 10000000));
   EXPECT_EQ(before_heartbeat, harness.statuses().size());
   EXPECT_EQ(throttled + 1u, harness.dropped());
   harness.session(2u, ugv_reset_msgs::ResetSession::PHASE_REQUESTING,
-                  ros::Time(11, 0), ros::WallTime(1000, 220000000));
+                  ros::Time(11, 0), steadyAt(1000, 220000000));
   auto heartbeat = harness.statuses();
   EXPECT_EQ(before_heartbeat + 1u, heartbeat.size());
   EXPECT_EQ(2u, heartbeat.back().generation());
   EXPECT_TRUE(heartbeat.back().has_result());
 
-  const ros::WallTime fresh(2000, 0);
+  const SteadyTimePoint fresh = steadyAt(2000, 0);
   harness.session(2u, ugv_reset_msgs::ResetSession::PHASE_REQUESTING,
                   ros::Time(11, 0), fresh);
   harness.diagnostic(fresh);
   EXPECT_FALSE(harness.resetStale());
-  const ros::WallTime stale(2002, 1000000);
+  const SteadyTimePoint stale = steadyAt(2002, 1000000);
   harness.diagnostic(stale);
   EXPECT_TRUE(harness.resetStale());
   const auto before_late_result = harness.statuses().size();
   const auto seen = harness.lastSeen();
   harness.result(2u, ugv_reset_msgs::ResetResult::OUTCOME_ARRIVED, 0u,
-                 result_stamp, ros::WallTime(2003, 0));
+                 result_stamp, steadyAt(2003, 0));
   EXPECT_EQ(before_late_result, harness.statuses().size());
   EXPECT_EQ(seen, harness.lastSeen());
-  harness.diagnostic(ros::WallTime(2003, 0));
+  harness.diagnostic(steadyAt(2003, 0));
   EXPECT_TRUE(harness.resetStale());
 }
 
@@ -264,15 +269,15 @@ TEST(ResetObservation, SmallerNewSessionMatchesDespiteOlderLargerCounter) {
   ResetObservationHarness harness;
   const ros::Time stamp(10, 0);
   harness.session(1000u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5000, 0));
+                  steadyAt(5000, 0));
   harness.result(1000u, ugv_reset_msgs::ResetResult::OUTCOME_STOPPED, 0u, stamp,
-                 ros::WallTime(5000, 1000000));
+                 steadyAt(5000, 1000000));
   harness.session(0u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5000, 2000000));
+                  steadyAt(5000, 2000000));
   harness.session(10u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5000, 3000000));
+                  steadyAt(5000, 3000000));
   harness.result(10u, ugv_reset_msgs::ResetResult::OUTCOME_ARRIVED, 0u, stamp,
-                 ros::WallTime(5000, 4000000));
+                 steadyAt(5000, 4000000));
   const auto statuses = harness.statuses();
   ASSERT_FALSE(statuses.empty());
   EXPECT_EQ(10u, statuses.back().generation());
@@ -285,11 +290,11 @@ TEST(ResetObservation, ResultArrivingBeforeItsSessionAttachesOnEquality) {
   ResetObservationHarness harness;
   const ros::Time stamp(10, 0);
   harness.session(1000u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5100, 0));
+                  steadyAt(5100, 0));
   harness.result(1000u, ugv_reset_msgs::ResetResult::OUTCOME_STOPPED, 0u, stamp,
-                 ros::WallTime(5100, 1000000));
+                 steadyAt(5100, 1000000));
   harness.result(10u, ugv_reset_msgs::ResetResult::OUTCOME_ARRIVED, 0u, stamp,
-                 ros::WallTime(5100, 2000000));
+                 steadyAt(5100, 2000000));
   auto before = harness.statuses();
   ASSERT_FALSE(before.empty());
   EXPECT_EQ(1000u, before.back().generation());
@@ -297,7 +302,7 @@ TEST(ResetObservation, ResultArrivingBeforeItsSessionAttachesOnEquality) {
   EXPECT_EQ(xgc::semantic::ground::v1::RESET_OUTCOME_STOPPED,
             before.back().result().outcome());
   harness.session(10u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5100, 3000000));
+                  steadyAt(5100, 3000000));
   auto attached = harness.statuses();
   EXPECT_EQ(10u, attached.back().generation());
   ASSERT_TRUE(attached.back().has_result());
@@ -309,16 +314,16 @@ TEST(ResetObservation, UnrelatedResultsDoNotClearTheCurrentMatch) {
   ResetObservationHarness harness;
   const ros::Time stamp(10, 0);
   harness.session(10u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5200, 0));
+                  steadyAt(5200, 0));
   harness.result(10u, ugv_reset_msgs::ResetResult::OUTCOME_ARRIVED, 0u, stamp,
-                 ros::WallTime(5200, 1000000));
+                 steadyAt(5200, 1000000));
   const auto matched = harness.statuses().size();
   harness.result(1000u, ugv_reset_msgs::ResetResult::OUTCOME_STOPPED, 0u, stamp,
-                 ros::WallTime(5200, 2000000));
+                 steadyAt(5200, 2000000));
   harness.result(999u, ugv_reset_msgs::ResetResult::OUTCOME_STOPPED, 0u, stamp,
-                 ros::WallTime(5200, 3000000));
+                 steadyAt(5200, 3000000));
   harness.session(10u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5200, 4000000));
+                  steadyAt(5200, 4000000));
   const auto statuses = harness.statuses();
   EXPECT_EQ(matched, statuses.size());
   EXPECT_EQ(10u, statuses.back().generation());
@@ -331,36 +336,36 @@ TEST(ResetObservation, ResultBeforeSessionDoesNotRefreshFreshness) {
   ResetObservationHarness harness;
   const ros::Time stamp(10, 0);
   harness.result(10u, ugv_reset_msgs::ResetResult::OUTCOME_ARRIVED, 0u, stamp,
-                 ros::WallTime(5300, 0));
+                 steadyAt(5300, 0));
   EXPECT_TRUE(harness.statuses().empty());
-  EXPECT_TRUE(harness.lastSeen().isZero());
+  EXPECT_EQ(SteadyTimePoint{}, harness.lastSeen());
   harness.session(10u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5300, 1000000));
+                  steadyAt(5300, 1000000));
   const auto statuses = harness.statuses();
   ASSERT_FALSE(statuses.empty());
   EXPECT_EQ(10u, statuses.back().generation());
   ASSERT_TRUE(statuses.back().has_result());
-  EXPECT_EQ(ros::WallTime(5300, 1000000), harness.lastSeen());
+  EXPECT_EQ(steadyAt(5300, 1000000), harness.lastSeen());
 }
 
 TEST(ResetObservation, OneCandidateRemainsUntilItsSessionArrives) {
   ResetObservationHarness harness;
   const ros::Time stamp(10, 0);
   harness.session(10u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5400, 0));
+                  steadyAt(5400, 0));
   harness.result(10u, ugv_reset_msgs::ResetResult::OUTCOME_ARRIVED, 0u, stamp,
-                 ros::WallTime(5400, 1000000));
+                 steadyAt(5400, 1000000));
   harness.result(11u, ugv_reset_msgs::ResetResult::OUTCOME_STOPPED, 0u, stamp,
-                 ros::WallTime(5400, 2000000));
+                 steadyAt(5400, 2000000));
   harness.session(10u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5400, 3000000));
+                  steadyAt(5400, 3000000));
   auto during = harness.statuses();
   EXPECT_EQ(10u, during.back().generation());
   ASSERT_TRUE(during.back().has_result());
   EXPECT_EQ(xgc::semantic::ground::v1::RESET_OUTCOME_ARRIVED,
             during.back().result().outcome());
   harness.session(11u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5400, 4000000));
+                  steadyAt(5400, 4000000));
   auto next = harness.statuses();
   EXPECT_EQ(11u, next.back().generation());
   ASSERT_TRUE(next.back().has_result());
@@ -372,15 +377,15 @@ TEST(ResetObservation, ASecondUnmatchedCandidateReplacesTheEarlierOne) {
   ResetObservationHarness harness;
   const ros::Time stamp(10, 0);
   harness.session(10u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5500, 0));
+                  steadyAt(5500, 0));
   harness.result(10u, ugv_reset_msgs::ResetResult::OUTCOME_ARRIVED, 0u, stamp,
-                 ros::WallTime(5500, 1000000));
+                 steadyAt(5500, 1000000));
   harness.result(11u, ugv_reset_msgs::ResetResult::OUTCOME_STOPPED, 0u, stamp,
-                 ros::WallTime(5500, 2000000));
+                 steadyAt(5500, 2000000));
   harness.result(12u, ugv_reset_msgs::ResetResult::OUTCOME_STOPPED, 0u, stamp,
-                 ros::WallTime(5500, 3000000));
+                 steadyAt(5500, 3000000));
   harness.session(11u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5500, 4000000));
+                  steadyAt(5500, 4000000));
   const auto statuses = harness.statuses();
   EXPECT_EQ(11u, statuses.back().generation());
   EXPECT_FALSE(statuses.back().has_result());
@@ -390,15 +395,15 @@ TEST(ResetObservation, LaterSessionProjectsTheLatestArrival) {
   ResetObservationHarness harness;
   const ros::Time stamp(10, 0);
   harness.session(1000u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5600, 0));
+                  steadyAt(5600, 0));
   harness.result(1000u, ugv_reset_msgs::ResetResult::OUTCOME_STOPPED, 0u, stamp,
-                 ros::WallTime(5600, 1000000));
+                 steadyAt(5600, 1000000));
   harness.session(10u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5600, 2000000));
+                  steadyAt(5600, 2000000));
   harness.result(10u, ugv_reset_msgs::ResetResult::OUTCOME_ARRIVED, 0u, stamp,
-                 ros::WallTime(5600, 3000000));
+                 steadyAt(5600, 3000000));
   harness.session(1000u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5600, 4000000));
+                  steadyAt(5600, 4000000));
   const auto statuses = harness.statuses();
   EXPECT_EQ(1000u, statuses.back().generation());
   ASSERT_TRUE(statuses.back().has_result());
@@ -410,13 +415,13 @@ TEST(ResetObservation, SameIdCollisionStaysUnresolved) {
   ResetObservationHarness harness;
   const ros::Time stamp(10, 0);
   harness.session(7u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5700, 0));
+                  steadyAt(5700, 0));
   harness.result(7u, ugv_reset_msgs::ResetResult::OUTCOME_ARRIVED, 0u, stamp,
-                 ros::WallTime(5700, 1000000));
+                 steadyAt(5700, 1000000));
   harness.session(0u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5700, 2000000));
+                  steadyAt(5700, 2000000));
   harness.session(7u, ugv_reset_msgs::ResetSession::PHASE_REQUESTING, stamp,
-                  ros::WallTime(5700, 3000000));
+                  steadyAt(5700, 3000000));
   // Equality cannot tell a reordered packet of session 7 from a new
   // controller that reused 7. An attached result is that collision.
   // It is not acceptance that a new session arrived.
@@ -431,14 +436,14 @@ TEST(ResetObservation, SameIdCollisionStaysUnresolved) {
 TEST(ResetObservation, InvalidResultsDoNotOccupyOrClear) {
   ResetObservationHarness harness;
   const ros::Time stamp(10, 0);
-  const ros::WallTime seen(5800, 0);
+  const SteadyTimePoint seen = steadyAt(5800, 0);
   harness.session(10u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp, seen);
   harness.result(10u, ugv_reset_msgs::ResetResult::OUTCOME_ARRIVED, 0u, stamp,
-                 ros::WallTime(5800, 1000000));
+                 steadyAt(5800, 1000000));
   const auto before = harness.statuses().size();
   harness.result(0u, ugv_reset_msgs::ResetResult::OUTCOME_STOPPED, 0u, stamp,
-                 ros::WallTime(5800, 2000000));
-  harness.result(11u, 0u, 0u, stamp, ros::WallTime(5800, 3000000));
+                 steadyAt(5800, 2000000));
+  harness.result(11u, 0u, 0u, stamp, steadyAt(5800, 3000000));
   const auto statuses = harness.statuses();
   EXPECT_EQ(before, statuses.size());
   EXPECT_EQ(seen, harness.lastSeen());
@@ -451,25 +456,25 @@ TEST(ResetObservation, InvalidResultsDoNotOccupyOrClear) {
 TEST(ResetObservation, StaleResultDoesNotRefreshAndAFreshSessionRematches) {
   ResetObservationHarness harness;
   const ros::Time stamp(10, 0);
-  const ros::WallTime seen(5900, 0);
+  const SteadyTimePoint seen = steadyAt(5900, 0);
   harness.session(10u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp, seen);
   harness.result(10u, ugv_reset_msgs::ResetResult::OUTCOME_ARRIVED, 0u, stamp,
-                 ros::WallTime(5900, 1000000));
+                 steadyAt(5900, 1000000));
   const auto before = harness.statuses().size();
-  harness.diagnostic(ros::WallTime(5902, 1000000));
+  harness.diagnostic(steadyAt(5902, 1000000));
   EXPECT_TRUE(harness.resetStale());
   harness.result(10u, ugv_reset_msgs::ResetResult::OUTCOME_ARRIVED, 0u, stamp,
-                 ros::WallTime(5902, 2000000));
+                 steadyAt(5902, 2000000));
   EXPECT_EQ(before, harness.statuses().size());
   EXPECT_EQ(seen, harness.lastSeen());
   harness.session(10u, ugv_reset_msgs::ResetSession::PHASE_IDLE, stamp,
-                  ros::WallTime(5903, 0));
+                  steadyAt(5903, 0));
   const auto statuses = harness.statuses();
   EXPECT_EQ(10u, statuses.back().generation());
   ASSERT_TRUE(statuses.back().has_result());
   EXPECT_EQ(xgc::semantic::ground::v1::RESET_OUTCOME_ARRIVED,
             statuses.back().result().outcome());
-  EXPECT_EQ(ros::WallTime(5903, 0), harness.lastSeen());
+  EXPECT_EQ(steadyAt(5903, 0), harness.lastSeen());
 }
 
 } // namespace

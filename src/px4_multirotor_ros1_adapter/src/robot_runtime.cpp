@@ -440,12 +440,14 @@ bool normalizeVisionPose(geometry_msgs::PoseStamped *message) {
          std::isfinite(orientation.z) && std::isfinite(orientation.w);
 }
 
-bool sourceIsFresh(const ros::WallTime &last_seen, const ros::WallTime &now,
+bool sourceIsFresh(SteadyTimePoint last_seen, SteadyTimePoint now,
                    double stale_after_seconds) {
-  if (last_seen.isZero() || stale_after_seconds <= 0.0 || now < last_seen) {
+  if (last_seen == SteadyTimePoint{} || stale_after_seconds <= 0.0 ||
+      now < last_seen) {
     return false;
   }
-  return (now - last_seen).toSec() <= stale_after_seconds;
+  return std::chrono::duration<double>(now - last_seen).count() <=
+         stale_after_seconds;
 }
 
 bool px4IsOnline(bool state_known, bool state_fresh, bool connected) {
@@ -1449,7 +1451,7 @@ bool RobotRuntime::installPx4(std::string *error) {
 }
 
 bool RobotRuntime::shouldEmitLocked(const std::string &channel_id,
-                                    const ros::WallTime &now) {
+                                    SteadyTimePoint now) {
   if (!status_demand_.count(channel_id) ||
       (!forced_channel_.empty() && forced_channel_ != channel_id))
     return false;
@@ -1459,8 +1461,9 @@ bool RobotRuntime::shouldEmitLocked(const std::string &channel_id,
     return false;
   }
   auto &last = last_output_[channel_id];
-  if (forced_channel_.empty() && !last.isZero() && now >= last &&
-      (now - last).toSec() < (1.0 / metadata.output_rate_hz)) {
+  if (forced_channel_.empty() && last != SteadyTimePoint{} && now >= last &&
+      std::chrono::duration<double>(now - last).count() <
+          (1.0 / metadata.output_rate_hz)) {
     return false;
   }
   last = now;
@@ -1511,13 +1514,13 @@ RobotRuntime::makeEnvelopeLocked(const std::string &channel_id,
                                       ? xgc::v1::CLOCK_DOMAIN_SIMULATION
                                       : xgc::v1::CLOCK_DOMAIN_NATIVE;
   }
-  ros::WallTime observed = ros::WallTime::now();
+    ros::WallTime observed = ros::WallTime::now();
   if (!forced_channel_.empty() && channel_id != "state.health" &&
       channel_id != "state.flight" && channel_id != "diagnostic.offboard-input" &&
       channel_id != "diagnostic.stream-health") {
     const auto source = sources_.find(channel_id);
-    if (source != sources_.end() && !source->second.last_seen.isZero())
-      observed = source->second.last_seen;
+    if (source != sources_.end() && !source->second.last_observed_wall.isZero())
+      observed = source->second.last_observed_wall;
   }
   context.observed_unix_nanos = static_cast<std::int64_t>(observed.toNSec());
 
@@ -1543,21 +1546,23 @@ void RobotRuntime::ensureSourceLocked(const std::string &channel_id,
 }
 
 void RobotRuntime::recordSourceLocked(const std::string &channel_id,
-                                      const ros::WallTime &now) {
+                                      SteadyTimePoint now) {
   auto source_it = sources_.find(channel_id);
   if (source_it == sources_.end())
     throw std::logic_error("semantic source was not installed: " + channel_id);
   auto &source = source_it->second;
-  if (source.window_started.isZero())
+  if (source.window_started == SteadyTimePoint{})
     source.window_started = now;
-  if (!source.last_seen.isZero() && now > source.last_seen) {
-    const double instantaneous_rate = 1.0 / (now - source.last_seen).toSec();
+  if (source.last_seen != SteadyTimePoint{} && now > source.last_seen) {
+    const double instantaneous_rate =
+        1.0 / std::chrono::duration<double>(now - source.last_seen).count();
     source.source_rate_hz =
         source.source_rate_hz <= 0.0
             ? instantaneous_rate
             : 0.8 * source.source_rate_hz + 0.2 * instantaneous_rate;
   }
   source.last_seen = now;
+  source.last_observed_wall = ros::WallTime::now();
   ++source.source_samples;
 }
 
@@ -1567,31 +1572,32 @@ void RobotRuntime::recordStateSourceLocked(const std::string &channel_id,
   if (source_it == sources_.end())
     throw std::logic_error("PX4 state source was not installed: " + channel_id);
   auto &source = source_it->second;
-  if (source.window_started.isZero()) {
-    source.window_started = !mavros_state_last_seen_.isZero()
+  if (source.window_started == SteadyTimePoint{}) {
+    source.window_started = mavros_state_last_seen_ != SteadyTimePoint{}
                                 ? mavros_state_last_seen_
                                 : mavros_extended_state_last_seen_;
   }
   if (count_sample)
     ++source.source_samples;
-  const bool flight_state_only = channel_id == "state.flight";
-  if (mavros_state_last_seen_.isZero() ||
-      (!flight_state_only && mavros_extended_state_last_seen_.isZero())) {
+  if (mavros_state_last_seen_ == SteadyTimePoint{}) {
     return;
   }
-  const ros::WallTime complete_input_time =
-      flight_state_only
-          ? mavros_state_last_seen_
-          : std::min(mavros_state_last_seen_, mavros_extended_state_last_seen_);
-  if (!source.last_seen.isZero() && complete_input_time > source.last_seen) {
+  const SteadyTimePoint complete_input_time = mavros_state_last_seen_;
+  if (source.last_seen != SteadyTimePoint{} &&
+      complete_input_time > source.last_seen) {
     const double instantaneous_rate =
-        1.0 / (complete_input_time - source.last_seen).toSec();
+        1.0 / std::chrono::duration<double>(complete_input_time -
+                                            source.last_seen)
+                  .count();
     source.source_rate_hz =
         source.source_rate_hz <= 0.0
             ? instantaneous_rate
             : 0.8 * source.source_rate_hz + 0.2 * instantaneous_rate;
   }
-  source.last_seen = complete_input_time;
+  if (source.last_seen != complete_input_time) {
+    source.last_seen = complete_input_time;
+    source.last_observed_wall = ros::WallTime::now();
+  }
 }
 
 void RobotRuntime::recordOutputLocked(const std::string &channel_id) {
@@ -1602,7 +1608,7 @@ void RobotRuntime::recordOutputLocked(const std::string &channel_id) {
 }
 
 void RobotRuntime::emitPositionErrorLocked(
-    const ros::Time &, const ros::WallTime &now,
+    const ros::Time &, SteadyTimePoint now,
     std::vector<xgc::robot::v1::RobotMessage> *messages) {
   static const std::string localization_error_channel = "state.localization.error";
   const auto &result = position_error_.latest();
@@ -1626,7 +1632,7 @@ void RobotRuntime::emitPositionErrorLocked(
 }
 
 void RobotRuntime::setPositioningHealthLocked(
-    const ros::WallTime & /*now*/,
+    SteadyTimePoint  /*now*/,
     xgc::semantic::common::v1::VehicleHealth *payload) const {
   if (payload == nullptr)
     return;
@@ -1678,18 +1684,20 @@ void RobotRuntime::setPositioningHealthLocked(
 
 std::uint64_t
 RobotRuntime::sourceAgeMillisLocked(const std::string &channel_id,
-                                    const ros::WallTime &now) const {
+                                    SteadyTimePoint now) const {
   const auto it = sources_.find(channel_id);
-  if (it == sources_.end() || it->second.last_seen.isZero() ||
+  if (it == sources_.end() || it->second.last_seen == SteadyTimePoint{} ||
       now < it->second.last_seen) {
     return 0;
   }
-  const double milliseconds = (now - it->second.last_seen).toSec() * 1000.0;
+  const double milliseconds =
+      std::chrono::duration<double, std::milli>(now - it->second.last_seen)
+          .count();
   return static_cast<std::uint64_t>(std::max(0.0, milliseconds));
 }
 
 const geometry_msgs::Quaternion *
-RobotRuntime::onlineFcOrientationLocked(const ros::WallTime &now,
+RobotRuntime::onlineFcOrientationLocked(SteadyTimePoint now,
                                         bool fc_online) const {
   if (!fc_online || !latest_pose_) {
     return nullptr;
@@ -1717,7 +1725,7 @@ void RobotRuntime::px4PoseCallback(
   if (!callback)
     return;
   std::vector<xgc::robot::v1::RobotMessage> output;
-  const ros::WallTime now = ros::WallTime::now();
+  const SteadyTimePoint now = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lock(mutex_);
     recordSourceLocked("state.pose", now);
@@ -1816,7 +1824,7 @@ void RobotRuntime::mocapPoseCallback(
   if (!callback)
     return;
   std::vector<xgc::robot::v1::RobotMessage> output;
-  const ros::WallTime now = ros::WallTime::now();
+  const SteadyTimePoint now = std::chrono::steady_clock::now();
   const double steady_now_s =
       xgc2_ros1_robot_adapter::monotonicPositioningNowSeconds();
   geometry_msgs::PoseStamped projected;
@@ -1983,7 +1991,7 @@ void RobotRuntime::mocapVelocityCallback(
   if (!callback)
     return;
   std::vector<xgc::robot::v1::RobotMessage> output;
-  const ros::WallTime now = ros::WallTime::now();
+  const SteadyTimePoint now = std::chrono::steady_clock::now();
   if (!(angular_valid ? xgc2_ros1_robot_adapter::validLocalizationTwist(*message)
                      : xgc2_ros1_robot_adapter::validLocalizationLinear(*message))) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -2063,7 +2071,7 @@ void RobotRuntime::mocapAccelerationCallback(
     return;
   }
   std::vector<xgc::robot::v1::RobotMessage> output;
-  const ros::WallTime now = ros::WallTime::now();
+  const SteadyTimePoint now = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (channelEnabled(state_mocap_acceleration_channel) &&
@@ -2101,7 +2109,7 @@ void RobotRuntime::px4VelocityCallback(
   if (!callback)
     return;
   std::vector<xgc::robot::v1::RobotMessage> output;
-  const ros::WallTime now = ros::WallTime::now();
+  const SteadyTimePoint now = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (channelEnabled("state.velocity") &&
@@ -2131,7 +2139,7 @@ void RobotRuntime::imuCallback(const sensor_msgs::Imu::ConstPtr &message) {
   if (!callback)
     return;
   std::vector<xgc::robot::v1::RobotMessage> output;
-  const ros::WallTime now = ros::WallTime::now();
+  const SteadyTimePoint now = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (channelEnabled("state.imu") &&
@@ -2169,7 +2177,7 @@ void RobotRuntime::batteryCallback(
   if (!callback)
     return;
   std::vector<xgc::robot::v1::RobotMessage> output;
-  const ros::WallTime now = ros::WallTime::now();
+  const SteadyTimePoint now = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lock(mutex_);
     recordSourceLocked("state.power", now);
@@ -2212,7 +2220,7 @@ void RobotRuntime::controllerStatusCallback(
   if (!callback)
     return;
   std::vector<xgc::robot::v1::RobotMessage> output;
-  const ros::WallTime now = ros::WallTime::now();
+  const SteadyTimePoint now = std::chrono::steady_clock::now();
   const ros::Time stamp = ros::Time::now();
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -2251,7 +2259,7 @@ void RobotRuntime::mavrosStateCallback(
                        message->mode.size() <= xgc2_ros1_robot_adapter::kMaximumTelemetryItemBytes;
   mavros_state_.mode = flight_mode_valid_ ? message->mode : std::string();
   has_mavros_state_ = true;
-  mavros_state_last_seen_ = ros::WallTime::now();
+  mavros_state_last_seen_ = std::chrono::steady_clock::now();
   if (channelRequired("state.health"))
     recordStateSourceLocked("state.health", true);
   if (channelRequired("state.flight"))
@@ -2266,7 +2274,7 @@ void RobotRuntime::mavrosExtendedStateCallback(
   std::lock_guard<std::mutex> lock(mutex_);
   mavros_extended_state_.landed_state = message->landed_state;
   has_mavros_extended_state_ = true;
-  mavros_extended_state_last_seen_ = ros::WallTime::now();
+  mavros_extended_state_last_seen_ = std::chrono::steady_clock::now();
   if (channelRequired("state.health"))
     recordStateSourceLocked("state.health", false);
 }
@@ -2279,7 +2287,7 @@ void RobotRuntime::mavrosEstimatorStatusCallback(
   std::lock_guard<std::mutex> lock(mutex_);
   mavros_estimator_status_ = *message;
   has_mavros_estimator_status_ = true;
-  mavros_estimator_status_last_seen_ = ros::WallTime::now();
+  mavros_estimator_status_last_seen_ = std::chrono::steady_clock::now();
   if (!message->attitude_status_flag || message->const_pos_mode_status_flag ||
       message->gps_glitch_status_flag || message->accel_error_status_flag) {
     ++estimator_degraded_count_;
@@ -2292,7 +2300,7 @@ void RobotRuntime::localSetpointCallback(
   if (!callback)
     return;
   std::vector<xgc::robot::v1::RobotMessage> output;
-  const ros::WallTime now = ros::WallTime::now();
+  const SteadyTimePoint now = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lock(mutex_);
     local_setpoint_.header.seq = message->header.seq;
@@ -2346,7 +2354,7 @@ void RobotRuntime::attitudeSetpointCallback(
   if (!callback)
     return;
   std::vector<xgc::robot::v1::RobotMessage> output;
-  const ros::WallTime now = ros::WallTime::now();
+  const SteadyTimePoint now = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lock(mutex_);
     attitude_setpoint_.header.seq = message->header.seq;
@@ -2389,7 +2397,7 @@ void RobotRuntime::timesyncStatusCallback(
   if (!callback)
     return;
   std::vector<xgc::robot::v1::RobotMessage> output;
-  const ros::WallTime now = ros::WallTime::now();
+  const SteadyTimePoint now = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lock(mutex_);
     recordSourceLocked(diagnostic_fcu_link_channel, now);
@@ -2432,7 +2440,7 @@ void RobotRuntime::emitPeriodic() {
     std::lock_guard<std::mutex> lock(mutex_);
     // Source callbacks record their wall time under this same lock. Sampling
     // earlier can make a freshly recorded source appear to be in the future.
-    const auto now = ros::WallTime::now();
+    const auto now = std::chrono::steady_clock::now();
     emitPx4PeriodicLocked(now, &messages);
     emitStreamHealthLocked(now, &messages);
   }
@@ -2571,7 +2579,7 @@ void RobotRuntime::SetStatusDemand(const std::set<std::string> &channels) {
   for (const auto &channel : retired) clearRetiredSourceLocked(channel);
   if (stopping_) return;
   try {
-    const auto now = ros::WallTime::now();
+    const auto now = std::chrono::steady_clock::now();
     for (const auto &channel : added) {
       forced_channel_ = channel;
       emitSnapshotLocked(channel, now, &messages);
@@ -2586,7 +2594,7 @@ void RobotRuntime::SetStatusDemand(const std::set<std::string> &channels) {
 }
 
 void RobotRuntime::emitSnapshotLocked(
-    const std::string &channel, const ros::WallTime &now,
+    const std::string &channel, SteadyTimePoint now,
     std::vector<xgc::robot::v1::RobotMessage> *messages) {
   if (channel == "state.health" || channel == "state.flight" ||
       channel == "diagnostic.offboard-input") {
@@ -2737,7 +2745,7 @@ void RobotRuntime::emitSnapshotLocked(
 }
 
 xgc2_ros1_robot_adapter::Px4HealthTruth
-RobotRuntime::healthTruthLocked(const ros::WallTime &now) const {
+RobotRuntime::healthTruthLocked(SteadyTimePoint now) const {
   const double health_stale_after =
       channelStaleAfterSeconds(profile_id_, "state.health");
   const bool health_state_fresh =
@@ -2817,7 +2825,7 @@ RobotRuntime::healthTruthLocked(const ros::WallTime &now) const {
 }
 
 xgc::semantic::common::v1::VehicleHealth RobotRuntime::healthLocked(
-    const ros::WallTime &now,
+    SteadyTimePoint now,
     const xgc2_ros1_robot_adapter::Px4HealthTruth *truth_override) const {
   const double health_stale_after =
       channelStaleAfterSeconds(profile_id_, "state.health");
@@ -2988,17 +2996,17 @@ void RobotRuntime::advanceReportedHealthCountersLocked(
 
 std::pair<bool, std::string> RobotRuntime::DescribeHealth() {
   std::lock_guard<std::mutex> lock(mutex_);
-  const auto health = healthLocked(ros::WallTime::now());
+  const auto health = healthLocked(std::chrono::steady_clock::now());
   return {health.online(), health.summary()};
 }
 
 xgc2_ros1_robot_adapter::Px4HealthTruth RobotRuntime::HealthTruth() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return healthTruthLocked(ros::WallTime::now());
+  return healthTruthLocked(std::chrono::steady_clock::now());
 }
 
 void RobotRuntime::emitPx4PeriodicLocked(
-    const ros::WallTime &now,
+    SteadyTimePoint now,
     std::vector<xgc::robot::v1::RobotMessage> *messages) {
   const bool needs_flight = status_demand_.count("state.flight") ||
                             status_demand_.count("diagnostic.offboard-input");
@@ -3050,10 +3058,10 @@ void RobotRuntime::emitPx4PeriodicLocked(
     const auto local_it = sources_.find("setpoint.local");
     const auto attitude_it = sources_.find("setpoint.attitude");
     const bool local_seen = has_local_setpoint_ && local_it != sources_.end() &&
-                            !local_it->second.last_seen.isZero();
+                            local_it->second.last_seen != SteadyTimePoint{};
     const bool attitude_seen = has_attitude_setpoint_ &&
                                attitude_it != sources_.end() &&
-                               !attitude_it->second.last_seen.isZero();
+                               attitude_it->second.last_seen != SteadyTimePoint{};
     const bool use_local =
         local_seen && (!attitude_seen || local_it->second.last_seen >=
                                              attitude_it->second.last_seen);
@@ -3122,7 +3130,7 @@ void RobotRuntime::emitPx4PeriodicLocked(
 }
 
 void RobotRuntime::emitStreamHealthLocked(
-    const ros::WallTime &now,
+    SteadyTimePoint now,
     std::vector<xgc::robot::v1::RobotMessage> *messages) {
   if (!channelEnabled("diagnostic.stream-health") ||
       !shouldEmitLocked("diagnostic.stream-health", now)) {
@@ -3144,11 +3152,12 @@ void RobotRuntime::emitStreamHealthLocked(
                              channel_id);
     }
     auto &source = source_it->second;
-    if (source.window_started.isZero())
+    if (source.window_started == SteadyTimePoint{})
       source.window_started = now;
-    const double elapsed = now >= source.window_started
-                               ? (now - source.window_started).toSec()
-                               : 0.0;
+    const double elapsed =
+        now >= source.window_started
+            ? std::chrono::duration<double>(now - source.window_started).count()
+            : 0.0;
     if (elapsed > 0.0) {
       source.source_rate_hz =
           static_cast<double>(source.source_samples) / elapsed;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -44,7 +45,8 @@ bool resolveMotionCommandTopic(
     const UgvVariant &variant,
     const xgc2_ros1_robot_adapter::RobotConfig &config, std::string *topic,
     std::string *error);
-bool sourceIsFresh(const ros::WallTime &last_seen, const ros::WallTime &now,
+using SteadyTimePoint = std::chrono::steady_clock::time_point;
+bool sourceIsFresh(SteadyTimePoint last_seen, SteadyTimePoint now,
                    double stale_after_seconds);
 struct StreamRateEstimate {
   double source_rate_hz = 0.0;
@@ -165,8 +167,9 @@ private:
   };
 
   struct SourceTracker {
-    ros::WallTime last_seen;
-    ros::WallTime window_started;
+    SteadyTimePoint last_seen{};
+    SteadyTimePoint window_started{};
+    ros::WallTime last_observed_wall;
     std::uint64_t source_samples = 0;
     std::uint64_t output_samples = 0;
     std::uint64_t dropped_samples = 0;
@@ -206,7 +209,7 @@ private:
   bool beginStatusUpdate();
   void endStatusUpdate();
   bool shouldEmitLocked(const std::string &channel_id,
-                        const ros::WallTime &now);
+                        SteadyTimePoint now);
   xgc::robot::v1::RobotMessage
   makeEnvelopeLocked(const std::string &channel_id,
                      const ros::Time &source_stamp,
@@ -216,12 +219,12 @@ private:
   void ensureSourceLocked(const std::string &endpoint,
                           double stale_after_seconds);
   void recordSourceLocked(const std::string &endpoint,
-                          const ros::WallTime &now);
+                          SteadyTimePoint now);
   void recordOutputLocked(const std::string &endpoint);
   bool sourceFreshLocked(const std::string &endpoint,
-                         const ros::WallTime &now) const;
+                         SteadyTimePoint now) const;
   std::uint64_t sourceAgeMillisLocked(const std::string &endpoint,
-                                      const ros::WallTime &now) const;
+                                      SteadyTimePoint now) const;
 
   void poseCallback(const geometry_msgs::PoseStamped::ConstPtr &message,
                     const xgc::v1::TimePoint *source_time = nullptr);
@@ -248,20 +251,20 @@ private:
   void resetResultCallback(
       const ugv_reset_msgs::ResetResult::ConstPtr &message);
   void noteResetSessionLocked(const ugv_reset_msgs::ResetSession &message,
-                              const ros::WallTime &now,
+                              SteadyTimePoint now,
                               std::vector<xgc::robot::v1::RobotMessage> *output);
   void noteResetResultLocked(const ugv_reset_msgs::ResetResult &message,
-                             const ros::WallTime &now,
+                             SteadyTimePoint now,
                              std::vector<xgc::robot::v1::RobotMessage> *output);
-  void publishResetLocked(const ros::WallTime &now,
+  void publishResetLocked(SteadyTimePoint now,
                           std::vector<xgc::robot::v1::RobotMessage> *output);
-  void emitHealthLocked(const ros::WallTime &now,
+  void emitHealthLocked(SteadyTimePoint now,
                         std::vector<xgc::robot::v1::RobotMessage> *messages);
-  void emitStreamHealthLocked(const ros::WallTime &now,
+  void emitStreamHealthLocked(SteadyTimePoint now,
                               std::vector<xgc::robot::v1::RobotMessage> *messages);
-  void emitSnapshotLocked(const std::string &channel, const ros::WallTime &now,
+  void emitSnapshotLocked(const std::string &channel, SteadyTimePoint now,
                           std::vector<xgc::robot::v1::RobotMessage> *messages);
-  xgc::semantic::common::v1::VehicleHealth healthLocked(const ros::WallTime &now) const;
+  xgc::semantic::common::v1::VehicleHealth healthLocked(SteadyTimePoint now) const;
 
   const UgvVariant &variant_;
   ros::NodeHandle node_handle_;
@@ -308,7 +311,7 @@ private:
   std::set<std::string> status_demand_;
   std::string forced_channel_;
   std::map<std::string, SourceTracker> sources_;
-  std::map<std::string, ros::WallTime> last_output_;
+  std::map<std::string, SteadyTimePoint> last_output_;
   std::map<std::string, std::uint64_t> sequences_;
 
   ChassisState chassis_status_;

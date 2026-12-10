@@ -964,7 +964,6 @@ SAFETY_CRITICAL_EXACT_TOPICS = frozenset((
 SAFETY_CRITICAL_TOPIC_SUFFIXES = (
     "/pose",
     "/mavros/state",
-    "/mavros/extended_state",
     "/mavros/vision_pose/pose",
     "/mavros/imu/data",
     "/mavros/battery",

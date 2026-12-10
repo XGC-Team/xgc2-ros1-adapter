@@ -156,11 +156,14 @@ public:
     value->header.frame_id = "body";
     runtime_->imuCallback(value);
   }
-  void state() {
+  void stateOnly() {
     mavros_msgs::State::Ptr value(new mavros_msgs::State);
     value->connected = true;
     value->mode = "OFFBOARD";
     runtime_->mavrosStateCallback(value);
+  }
+  void state() {
+    stateOnly();
     mavros_msgs::ExtendedState::Ptr extended(new mavros_msgs::ExtendedState);
     runtime_->mavrosExtendedStateCallback(extended);
   }
@@ -300,7 +303,7 @@ public:
   // Model a real callback recording its first source after Periodic captured
   // time, but before Periodic acquires the runtime's source lock.
   void periodicAcrossFirstSource() {
-    std::promise<ros::WallTime> captured;
+    std::promise<SteadyTimePoint> captured;
     auto captured_future = captured.get_future();
     std::unique_lock<std::mutex> lock(runtime_->mutex_);
     auto &source = runtime_->sources_.at("state.imu");
@@ -309,13 +312,13 @@ public:
     source.stale_after_seconds = stale_after;
     runtime_->last_output_.erase("diagnostic.stream-health");
     std::thread periodic([&] {
-      const auto now = ros::WallTime::now();
+      const auto now = std::chrono::steady_clock::now();
       captured.set_value(now);
       runtime_->emitPeriodic();
     });
     const auto before = captured_future.get();
-    auto observed = ros::WallTime::now();
-    while (observed <= before) observed = ros::WallTime::now();
+    auto observed = std::chrono::steady_clock::now();
+    while (observed <= before) observed = std::chrono::steady_clock::now();
     runtime_->recordSourceLocked("state.imu", observed);
     lock.unlock();
     periodic.join();
@@ -330,6 +333,10 @@ public:
     std::lock_guard<std::mutex> lock(mutex_);
     messages_.clear();
   }
+  void clearOutputThrottle() {
+    std::lock_guard<std::mutex> lock(runtime_->mutex_);
+    runtime_->last_output_.clear();
+  }
   std::uint64_t encoded() {
     std::lock_guard<std::mutex> lock(runtime_->mutex_);
     std::uint64_t total = 0;
@@ -338,7 +345,7 @@ public:
   }
   std::uint64_t rawObserved(const std::string &channel) {
     std::lock_guard<std::mutex> lock(runtime_->mutex_);
-    return runtime_->sources_.at(channel).last_seen.toNSec();
+    return runtime_->sources_.at(channel).last_observed_wall.toNSec();
   }
   std::vector<xgc::robot::v1::RobotMessage> messages() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -2462,6 +2469,44 @@ TEST(StatusDemand, RemoveAndReapplyActivatesUpdatedMocapExtrinsicSynchronouslyPr
   server_thread.join();
   EXPECT_EQ(xgc2_ros1_robot_adapter::kExitOk, exit_code);
   spinner.stop();
+}
+TEST(StatusDemand, StateHealthStaysFreshWithoutExtendedState) {
+  StatusDemandHarness source;
+  source.demand({"state.health", "state.flight", "diagnostic.stream-health"});
+  source.stateOnly();
+  source.clearMessages();
+  source.clearOutputThrottle();
+  source.periodic();
+  const auto frames = source.messages();
+  bool saw_health = false;
+  bool saw_flight = false;
+  bool saw_missing_fault = false;
+  for (const auto &frame : frames) {
+    if (frame.channel_id() == "diagnostic.stream-health") {
+      xgc::semantic::common::v1::StreamHealthReport report;
+      ASSERT_TRUE(report.ParseFromString(frame.message().payload().value()));
+      for (const auto &channel : report.channels()) {
+        if (channel.channel_id() == "state.health") {
+          saw_health = true;
+          EXPECT_FALSE(channel.stale());
+        } else if (channel.channel_id() == "state.flight") {
+          saw_flight = true;
+          EXPECT_FALSE(channel.stale());
+        }
+      }
+    } else if (frame.channel_id() == "state.health") {
+      xgc::semantic::common::v1::VehicleHealth health;
+      ASSERT_TRUE(health.ParseFromString(frame.message().payload().value()));
+      EXPECT_TRUE(health.online());
+      for (const auto &fault : health.faults()) {
+        if (fault.code() == "mavros.extended-state.missing")
+          saw_missing_fault = true;
+      }
+    }
+  }
+  EXPECT_TRUE(saw_health);
+  EXPECT_TRUE(saw_flight);
+  EXPECT_TRUE(saw_missing_fault);
 }
 } // namespace xgc_px4_multirotor_ros1_adapter
 

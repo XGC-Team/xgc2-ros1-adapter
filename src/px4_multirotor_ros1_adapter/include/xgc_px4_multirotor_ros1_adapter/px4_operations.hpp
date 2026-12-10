@@ -16,7 +16,7 @@
 
 namespace xgc_px4_multirotor_ros1_adapter {
 
-constexpr double kDefaultPx4StateTimeoutSeconds = 1.0;
+constexpr double kDefaultPx4StateTimeoutSeconds = 3.0;
 constexpr std::uint16_t kPx4RebootMavCommand = 246u;
 constexpr float kPx4NormalRebootParam1 = 1.0F;
 constexpr std::uint16_t kPx4ForceDisarmMavCommand = 400u;
@@ -70,7 +70,7 @@ struct Px4StateSnapshot {
   bool known = false;
   bool connected = false;
   bool armed = false;
-  ros::WallTime observed_at;
+  std::chrono::steady_clock::time_point observed_at{};
 };
 
 enum class Px4RebootReadiness {
@@ -82,7 +82,7 @@ enum class Px4RebootReadiness {
 };
 
 Px4RebootReadiness evaluatePx4RebootReadiness(
-    const Px4StateSnapshot &state, const ros::WallTime &now,
+    const Px4StateSnapshot &state, std::chrono::steady_clock::time_point now,
     double state_timeout_seconds = kDefaultPx4StateTimeoutSeconds);
 const char *px4RebootReadinessDetail(Px4RebootReadiness readiness);
 
