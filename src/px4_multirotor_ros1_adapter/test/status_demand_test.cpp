@@ -337,6 +337,17 @@ public:
     std::lock_guard<std::mutex> lock(runtime_->mutex_);
     runtime_->last_output_.clear();
   }
+  SteadyTimePoint expireSource(const std::string &channel) {
+    std::lock_guard<std::mutex> lock(runtime_->mutex_);
+    auto &entry = runtime_->sources_.at(channel);
+    const auto delta = std::chrono::duration_cast<SteadyTimePoint::duration>(
+        std::chrono::duration<double>(entry.stale_after_seconds + 0.1));
+    entry.last_seen -= delta;
+    if (channel == "state.flight") {
+      runtime_->mavros_state_last_seen_ -= delta;
+    }
+    return entry.last_seen;
+  }
   std::uint64_t encoded() {
     std::lock_guard<std::mutex> lock(runtime_->mutex_);
     std::uint64_t total = 0;
@@ -2507,6 +2518,60 @@ TEST(StatusDemand, StateHealthStaysFreshWithoutExtendedState) {
   EXPECT_TRUE(saw_health);
   EXPECT_TRUE(saw_flight);
   EXPECT_TRUE(saw_missing_fault);
+}
+TEST(StatusDemand, StaleCachedSnapshotsAreNotEmittedOnNewDemand) {
+  StatusDemandHarness source;
+  source.seedAll();
+  source.pose(2);
+  source.demand({"state.pose"});
+  ASSERT_EQ(1u, source.messages().size());
+  source.demand({});
+  source.clearMessages();
+  source.clearOutputThrottle();
+
+  const std::vector<std::string> cached_channels = {
+      "state.pose", "state.mocap.pose", "state.vision.pose", "state.velocity",
+      "state.mocap.velocity", "state.mocap.acceleration", "state.mocap.speed",
+      "state.localization.error", "state.imu", "state.power", "state.flight",
+      "state.controller", "setpoint.local", "setpoint.attitude",
+      "diagnostic.fcu-link"};
+  for (const auto &channel : cached_channels) {
+    SCOPED_TRACE(channel);
+    ASSERT_NE(SteadyTimePoint{}, source.expireSource(channel));
+    source.demand({channel});
+    EXPECT_TRUE(source.messages().empty());
+    source.demand({});
+  }
+
+  for (const std::string diagnostic : {"state.health", "diagnostic.offboard-input",
+                                       "diagnostic.stream-health"}) {
+    SCOPED_TRACE(diagnostic);
+    source.clearMessages();
+    source.demand({diagnostic});
+    ASSERT_EQ(1u, source.messages().size());
+    EXPECT_EQ(diagnostic, source.messages().front().channel_id());
+    source.demand({});
+  }
+
+  source.clearMessages();
+  source.demand({"state.pose"});
+  EXPECT_TRUE(source.messages().empty());
+  source.pose(9);
+  ASSERT_EQ(1u, source.messages().size());
+  xgc::semantic::common::v1::PoseEstimate live_pose;
+  ASSERT_TRUE(live_pose.ParseFromString(
+      source.messages().front().message().payload().value()));
+  EXPECT_DOUBLE_EQ(9.0, live_pose.position().x());
+
+  source.demand({});
+  source.clearMessages();
+  source.demand({"state.pose"});
+  ASSERT_EQ(1u, source.messages().size());
+  xgc::semantic::common::v1::PoseEstimate fresh_snapshot;
+  ASSERT_TRUE(fresh_snapshot.ParseFromString(
+      source.messages().front().message().payload().value()));
+  EXPECT_DOUBLE_EQ(9.0, fresh_snapshot.position().x());
+  source.demand({});
 }
 } // namespace xgc_px4_multirotor_ros1_adapter
 

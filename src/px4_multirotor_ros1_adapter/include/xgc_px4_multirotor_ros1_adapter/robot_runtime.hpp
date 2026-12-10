@@ -213,6 +213,8 @@ private:
   void setPositioningHealthLocked(
       SteadyTimePoint now,
       xgc::semantic::common::v1::VehicleHealth *payload) const;
+  bool sourceFreshLocked(const std::string &channel_id,
+                         SteadyTimePoint now) const;
   std::uint64_t sourceAgeMillisLocked(const std::string &channel_id,
                                       SteadyTimePoint now) const;
   const geometry_msgs::Quaternion *

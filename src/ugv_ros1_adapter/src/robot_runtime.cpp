@@ -2219,6 +2219,9 @@ void RobotRuntime::emitSnapshotLocked(
     emitStreamHealthLocked(now, messages);
     return;
   }
+  if (!sourceFreshLocked(channel, now)) {
+    return;
+  }
   if (channel == "state.reset") {
     publishResetLocked(now, messages);
     return;

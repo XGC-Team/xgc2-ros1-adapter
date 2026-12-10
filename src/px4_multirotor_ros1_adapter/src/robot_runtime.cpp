@@ -1682,6 +1682,14 @@ void RobotRuntime::setPositioningHealthLocked(
       static_cast<std::uint32_t>(result.sample_count));
 }
 
+bool RobotRuntime::sourceFreshLocked(const std::string &channel_id,
+                                     SteadyTimePoint now) const {
+  const auto it = sources_.find(channel_id);
+  return it != sources_.end() &&
+         sourceIsFresh(it->second.last_seen, now,
+                       it->second.stale_after_seconds);
+}
+
 std::uint64_t
 RobotRuntime::sourceAgeMillisLocked(const std::string &channel_id,
                                     SteadyTimePoint now) const {
@@ -2596,13 +2604,19 @@ void RobotRuntime::SetStatusDemand(const std::set<std::string> &channels) {
 void RobotRuntime::emitSnapshotLocked(
     const std::string &channel, SteadyTimePoint now,
     std::vector<xgc::robot::v1::RobotMessage> *messages) {
-  if (channel == "state.health" || channel == "state.flight" ||
-      channel == "diagnostic.offboard-input") {
+  if (channel == "state.health" || channel == "diagnostic.offboard-input") {
     emitPx4PeriodicLocked(now, messages);
     return;
   }
   if (channel == "diagnostic.stream-health") {
     emitStreamHealthLocked(now, messages);
+    return;
+  }
+  if (!sourceFreshLocked(channel, now)) {
+    return;
+  }
+  if (channel == "state.flight") {
+    emitPx4PeriodicLocked(now, messages);
     return;
   }
   if (channel == "state.pose" && latest_pose_) {

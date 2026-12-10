@@ -217,6 +217,22 @@ public:
     std::lock_guard<std::mutex> lock(runtime_->mutex_);
     return runtime_->sources_.at(channel).last_observed_wall.toNSec();
   }
+  void clearMessages() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    messages_.clear();
+  }
+  void clearOutputThrottle() {
+    std::lock_guard<std::mutex> lock(runtime_->mutex_);
+    runtime_->last_output_.clear();
+  }
+  SteadyTimePoint expireSource(const std::string &channel) {
+    std::lock_guard<std::mutex> lock(runtime_->mutex_);
+    auto &entry = runtime_->sources_.at(channel);
+    const auto delta = std::chrono::duration_cast<SteadyTimePoint::duration>(
+        std::chrono::duration<double>(entry.stale_after_seconds + 0.1));
+    entry.last_seen -= delta;
+    return entry.last_seen;
+  }
   std::vector<xgc::robot::v1::RobotMessage> messages() {
     std::lock_guard<std::mutex> lock(mutex_);
     return messages_;
@@ -647,6 +663,58 @@ TEST(StatusDemand, StopJoinsAnOpeningSnapshotEmitter) {
   const auto before = source.messages().size();
   source.pose(8);
   EXPECT_EQ(before, source.messages().size());
+}
+
+TEST(StatusDemand, StaleCachedSnapshotsAreNotEmittedOnNewDemand) {
+  StatusDemandHarness source;
+  source.seedAll();
+  source.pose(2);
+  source.demand({"vrpn.position"});
+  ASSERT_EQ(1u, source.messages().size());
+  source.demand({});
+  source.clearMessages();
+  source.clearOutputThrottle();
+
+  const std::vector<std::string> cached_channels = {
+      "vrpn.position", "command.velocity", "vrpn.velocity", "vrpn.acceleration",
+      "vrpn.speed", "state.imu", "state.power", "state.chassis",
+      "state.controller", "state.reset"};
+  for (const auto &channel : cached_channels) {
+    SCOPED_TRACE(channel);
+    ASSERT_NE(SteadyTimePoint{}, source.expireSource(channel));
+    source.demand({channel});
+    EXPECT_TRUE(source.messages().empty());
+    source.demand({});
+  }
+
+  for (const std::string diagnostic : {"state.health", "diagnostic.stream-health"}) {
+    SCOPED_TRACE(diagnostic);
+    source.clearMessages();
+    source.demand({diagnostic});
+    ASSERT_EQ(1u, source.messages().size());
+    EXPECT_EQ(diagnostic, source.messages().front().channel_id());
+    source.demand({});
+  }
+
+  source.clearMessages();
+  source.demand({"vrpn.position"});
+  EXPECT_TRUE(source.messages().empty());
+  source.pose(9);
+  ASSERT_EQ(1u, source.messages().size());
+  xgc::semantic::common::v1::PoseEstimate live_pose;
+  ASSERT_TRUE(live_pose.ParseFromString(
+      source.messages().front().message().payload().value()));
+  EXPECT_DOUBLE_EQ(9.0, live_pose.position().x());
+
+  source.demand({});
+  source.clearMessages();
+  source.demand({"vrpn.position"});
+  ASSERT_EQ(1u, source.messages().size());
+  xgc::semantic::common::v1::PoseEstimate fresh_snapshot;
+  ASSERT_TRUE(fresh_snapshot.ParseFromString(
+      source.messages().front().message().payload().value()));
+  EXPECT_DOUBLE_EQ(9.0, fresh_snapshot.position().x());
+  source.demand({});
 }
 } // namespace xgc_ugv_ros1_adapter
 
