@@ -11,6 +11,7 @@
 #include <ros/ros.h>
 #include <zenoh.h>
 
+#include <dirent.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -236,6 +237,22 @@ public:
   }
   std::size_t visionSubscriberCount() const {
     return runtime_->vision_pose_publisher_.getNumSubscribers();
+  }
+  std::size_t airborneRecoveryCount() const {
+    std::lock_guard<std::mutex> lock(runtime_->mutex_);
+    return runtime_->airborne_recovery_count_;
+  }
+  static void setLatchDirectoryForTest(const std::string &directory) {
+    RobotRuntime::setAirborneFreezeLatchDirectoryForTest(directory);
+  }
+  static void clearInMemoryLatchesForTest() {
+    RobotRuntime::clearInMemoryAirborneFreezeLatchesForTest();
+  }
+  static std::string latchFilePathForTest(const std::string &robot_id,
+                                          const std::string &robot_namespace) {
+    return RobotRuntime::airborneFreezeLatchFilePathForTest(
+        robot_id, robot_namespace,
+        InstalledContract().primaryProfile().profile_id);
   }
   void mocapPose(double x, double y, double z, double qx, double qy, double qz,
                  double qw, const ros::Time &stamp = ros::Time(12, 3)) {
@@ -2922,15 +2939,297 @@ TEST(AirborneFreezeSuppression, SmoothRecoveryWithinBoundsResumesAndClearsFault)
                               nullptr));
 
   capture.clear();
-  const auto q_ok = yawQuaternionDeg(20.0); // <= 30 deg
-  harness.mocapPoseAt(1.40, 0.0, 1.0, 0.0, 0.0, q_ok.z, q_ok.w, steadyMs(2400),
-                      2.40); // 0.40 m <= 0.50 m
+  // First 4 consecutive advancing bounded frames must stay suppressed.
+  for (std::size_t k = 1u; k < kAirborneFreezeRecoveryFrames; ++k) {
+    const std::int64_t t_ms = 2360 + static_cast<std::int64_t>(k) * 40;
+    const auto q_ok = yawQuaternionDeg(4.0 * static_cast<double>(k));
+    harness.mocapPoseAt(1.0 + 0.08 * static_cast<double>(k), 0.0, 1.0, 0.0, 0.0,
+                        q_ok.z, q_ok.w, steadyMs(t_ms), t_ms / 1000.0);
+    EXPECT_EQ(k, harness.airborneRecoveryCount());
+  }
+  capture.settle();
+  EXPECT_EQ(std::make_pair(std::size_t{0u}, std::size_t{0u}), capture.counts());
+  EXPECT_EQ(xgc2_ros1_robot_adapter::VisionOutputState::kUnobserved,
+            harness.visionOutputState());
+  EXPECT_TRUE(findHealthFault(harness.healthAt(steadyMs(2520)),
+                              "mocap.vision.injection_suppressed", nullptr,
+                              nullptr));
+
+  // 5th consecutive bounded advancing frame (1.40 m <= 0.50 m, 20 deg <= 30 deg)
+  // resumes publishing cleanly and clears the fault.
+  const auto q_final = yawQuaternionDeg(20.0);
+  harness.mocapPoseAt(1.40, 0.0, 1.0, 0.0, 0.0, q_final.z, q_final.w,
+                      steadyMs(2560), 2.56);
   EXPECT_TRUE(capture.waitForAtLeast(1u, 1u));
   EXPECT_EQ(xgc2_ros1_robot_adapter::VisionOutputState::kPublishingValid,
             harness.visionOutputState());
-  EXPECT_FALSE(findHealthFault(harness.healthAt(steadyMs(2400)),
+  EXPECT_FALSE(findHealthFault(harness.healthAt(steadyMs(2560)),
                                "mocap.vision.injection_suppressed", nullptr,
                                nullptr));
+}
+
+TEST(AirborneFreezeSuppression, NudgeFollowedByJumpStaysSuppressedAndLatches) {
+  struct Case {
+    const char *name;
+    double first_x;
+    double first_yaw_deg;
+    double second_x;
+    double second_yaw_deg;
+    bool second_nan;
+  };
+  const Case cases[] = {
+      // 1 mm nudge (passes anchor bound) then 1.4 m jump.
+      {"nudge_then_jump", 1.001, 0.0, 2.401, 0.0, false},
+      // Both within 0.50 m of anchor (1.0), but inter-frame step 0.35 m > 0.25 m.
+      {"step_pos_jump", 1.40, 0.0, 1.05, 0.0, false},
+      // Both within 30 deg of anchor (0 deg), but inter-frame step 18 deg > 15 deg.
+      {"step_att_jump", 1.05, 20.0, 1.08, 2.0, false},
+      // Valid first recovery frame followed by non-finite sample.
+      {"mid_recovery_nan", 1.05, 0.0, 0.0, 0.0, true},
+  };
+  for (const auto &tc : cases) {
+    SCOPED_TRACE(tc.name);
+    const std::string id = std::string("af_p03_") + tc.name;
+    const std::string prefix = "/" + id;
+    StatusDemandHarness harness(true, prefix + "/canonical", prefix + "/vision",
+                                {}, {}, 0.0, id, prefix, true);
+    ros::NodeHandle nh;
+    PoseTopicCapture capture(nh, prefix + "/canonical", prefix + "/vision",
+                             harness);
+    ASSERT_GE(harness.canonicalSubscriberCount(), 1u);
+
+    harness.stateAt(true, true, steadyMs(1000));
+    for (int i = 0; i < 10; ++i) {
+      const std::int64_t t_ms = 2000 + i * 40;
+      harness.mocapPoseAt(1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(t_ms),
+                          t_ms / 1000.0);
+    }
+    ASSERT_TRUE(capture.waitForAtLeast(9u, 9u));
+    capture.settle();
+    capture.clear();
+
+    const auto q1 = yawQuaternionDeg(tc.first_yaw_deg);
+    harness.mocapPoseAt(tc.first_x, 0.0, 1.0, 0.0, 0.0, q1.z, q1.w,
+                        steadyMs(2400), 2.40);
+    EXPECT_EQ(1u, harness.airborneRecoveryCount());
+
+    if (tc.second_nan) {
+      const double nan = std::numeric_limits<double>::quiet_NaN();
+      harness.mocapPoseAt(nan, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(2440),
+                          2.44);
+    } else {
+      const auto q2 = yawQuaternionDeg(tc.second_yaw_deg);
+      harness.mocapPoseAt(tc.second_x, 0.0, 1.0, 0.0, 0.0, q2.z, q2.w,
+                          steadyMs(2440), 2.44);
+    }
+    // Subsequent 6 clean advancing frames near anchor must stay latched off.
+    for (int i = 1; i <= 6; ++i) {
+      const std::int64_t t_ms = 2440 + i * 40;
+      harness.mocapPoseAt(1.0 + 0.02 * i, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+                          steadyMs(t_ms), t_ms / 1000.0);
+    }
+    capture.settle();
+    EXPECT_EQ(std::make_pair(std::size_t{0u}, std::size_t{0u}), capture.counts());
+    std::uint32_t severity = 0u;
+    std::string summary;
+    ASSERT_TRUE(findHealthFault(harness.healthAt(steadyMs(2680)),
+                                "mocap.vision.injection_suppressed", &severity,
+                                &summary));
+    EXPECT_EQ(2u, severity);
+    EXPECT_NE(std::string::npos, summary.find("latched"));
+
+    harness.stateAt(true, false, steadyMs(2720));
+  }
+}
+
+TEST(AirborneFreezeSuppression, MidRecoveryRepeatResetsStreakAndRequiresFiveCleanFrames) {
+  const std::string prefix = "/airborne_freeze_mid_repeat";
+  StatusDemandHarness harness(true, prefix + "/canonical", prefix + "/vision",
+                              {}, {}, 0.0, "af_mid_repeat", prefix, true);
+  ros::NodeHandle nh;
+  PoseTopicCapture capture(nh, prefix + "/canonical", prefix + "/vision",
+                           harness);
+  ASSERT_GE(harness.canonicalSubscriberCount(), 1u);
+
+  harness.stateAt(true, true, steadyMs(1000));
+  for (int i = 0; i < 10; ++i) {
+    const std::int64_t t_ms = 2000 + i * 40;
+    harness.mocapPoseAt(1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(t_ms),
+                        t_ms / 1000.0);
+  }
+  ASSERT_TRUE(capture.waitForAtLeast(9u, 9u));
+  capture.settle();
+  capture.clear();
+
+  // 3 advancing frames advance streak to 3.
+  for (int i = 1; i <= 3; ++i) {
+    const std::int64_t t_ms = 2360 + i * 40;
+    harness.mocapPoseAt(1.0 + 0.05 * i, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+                        steadyMs(t_ms), t_ms / 1000.0);
+  }
+  EXPECT_EQ(3u, harness.airborneRecoveryCount());
+
+  // Repeated frame (including quaternion sign flip) resets streak to 0 and
+  // keeps it pinned at 0 across back-to-back repeats.
+  harness.mocapPoseAt(1.15, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0, steadyMs(2520), 2.52);
+  EXPECT_EQ(0u, harness.airborneRecoveryCount());
+  harness.mocapPoseAt(1.15, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(2560), 2.56);
+  EXPECT_EQ(0u, harness.airborneRecoveryCount());
+
+  // Next 4 clean advancing frames stay suppressed; original anchor (1.0) retained.
+  for (int i = 1; i <= 4; ++i) {
+    const std::int64_t t_ms = 2560 + i * 40;
+    harness.mocapPoseAt(1.15 + 0.03 * i, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+                        steadyMs(t_ms), t_ms / 1000.0);
+    EXPECT_EQ(static_cast<std::size_t>(i), harness.airborneRecoveryCount());
+  }
+  capture.settle();
+  EXPECT_EQ(std::make_pair(std::size_t{0u}, std::size_t{0u}), capture.counts());
+
+  // 5th consecutive clean advancing frame resumes publishing.
+  harness.mocapPoseAt(1.30, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(2760), 2.76);
+  EXPECT_TRUE(capture.waitForAtLeast(1u, 1u));
+  EXPECT_FALSE(findHealthFault(harness.healthAt(steadyMs(2760)),
+                               "mocap.vision.injection_suppressed", nullptr,
+                               nullptr));
+}
+
+TEST(AirborneFreezeSuppression, LatchPersistsAcrossRecreationAndRestartWhileArmed) {
+  const std::string id = "af_persist_armed";
+  const std::string prefix = "/" + id;
+  const std::string latch_file =
+      StatusDemandHarness::latchFilePathForTest(id, prefix);
+  struct stat st {};
+
+  // Instance 1: trip freeze and trigger recovery jump latch without disarming.
+  {
+    StatusDemandHarness harness(true, prefix + "/canonical", prefix + "/vision",
+                                {}, {}, 0.0, id, prefix, true);
+    ros::NodeHandle nh;
+    PoseTopicCapture capture(nh, prefix + "/canonical", prefix + "/vision",
+                             harness);
+    ASSERT_GE(harness.canonicalSubscriberCount(), 1u);
+    harness.stateAt(true, true, steadyMs(1000));
+    for (int i = 0; i < 10; ++i) {
+      const std::int64_t t_ms = 2000 + i * 40;
+      harness.mocapPoseAt(1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(t_ms),
+                          t_ms / 1000.0);
+    }
+    ASSERT_TRUE(capture.waitForAtLeast(9u, 9u));
+    harness.mocapPoseAt(2.5, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(2400), 2.40);
+    ASSERT_TRUE(findHealthFault(harness.healthAt(steadyMs(2400)),
+                                "mocap.vision.injection_suppressed", nullptr,
+                                nullptr));
+  }
+  ASSERT_EQ(0, ::stat(latch_file.c_str(), &st));
+
+  // Instance 2 (in-memory latch): stays latched before and while connected && armed.
+  {
+    StatusDemandHarness harness(true, prefix + "/canonical", prefix + "/vision",
+                                {}, {}, 0.0, id, prefix, true);
+    ros::NodeHandle nh;
+    PoseTopicCapture capture(nh, prefix + "/canonical", prefix + "/vision",
+                             harness);
+    ASSERT_GE(harness.canonicalSubscriberCount(), 1u);
+    harness.mocapPoseAt(2.55, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(3000), 3.00);
+    harness.stateAt(true, true, steadyMs(3040));
+    for (int i = 1; i <= 8; ++i) {
+      const std::int64_t t_ms = 3040 + i * 40;
+      harness.mocapPoseAt(2.55 + 0.03 * i, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+                          steadyMs(t_ms), t_ms / 1000.0);
+    }
+    capture.settle();
+    EXPECT_EQ(std::make_pair(std::size_t{0u}, std::size_t{0u}), capture.counts());
+    std::string summary;
+    ASSERT_TRUE(findHealthFault(harness.healthAt(steadyMs(3360)),
+                                "mocap.vision.injection_suppressed", nullptr,
+                                &summary));
+    EXPECT_NE(std::string::npos, summary.find("latched"));
+  }
+
+  // Disabled instance must neither read nor erase the existing latch file.
+  {
+    StatusDemandHarness disabled(true, prefix + "/canonical", prefix + "/vision",
+                                 {}, {}, 0.0, id, prefix, false);
+    ros::NodeHandle nh;
+    PoseTopicCapture capture(nh, prefix + "/canonical", prefix + "/vision",
+                             disabled);
+    ASSERT_GE(disabled.canonicalSubscriberCount(), 1u);
+    disabled.stateAt(true, false, steadyMs(3400));
+    disabled.mocapPoseAt(2.8, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(3440), 3.44);
+    EXPECT_TRUE(capture.waitForAtLeast(1u, 1u));
+  }
+  ASSERT_EQ(0, ::stat(latch_file.c_str(), &st));
+
+  // Instance 3 (simulated process restart: clear in-memory registry so only
+  // the per-boot tmpfs latch file remains).
+  StatusDemandHarness::clearInMemoryLatchesForTest();
+  {
+    StatusDemandHarness harness(true, prefix + "/canonical", prefix + "/vision",
+                                {}, {}, 0.0, id, prefix, true);
+    ros::NodeHandle nh;
+    PoseTopicCapture capture(nh, prefix + "/canonical", prefix + "/vision",
+                             harness);
+    ASSERT_GE(harness.canonicalSubscriberCount(), 1u);
+    harness.mocapPoseAt(2.9, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(4000), 4.00);
+    harness.stateAt(false, false, steadyMs(4040));
+    harness.stateAt(true, true, steadyMs(4080));
+    for (int i = 1; i <= 6; ++i) {
+      const std::int64_t t_ms = 4080 + i * 40;
+      harness.mocapPoseAt(2.9 + 0.02 * i, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+                          steadyMs(t_ms), t_ms / 1000.0);
+    }
+    capture.settle();
+    EXPECT_EQ(std::make_pair(std::size_t{0u}, std::size_t{0u}), capture.counts());
+
+    // Only confirmed connected && !armed clears latch in memory and on disk.
+    harness.stateAt(true, false, steadyMs(4400));
+    EXPECT_NE(0, ::stat(latch_file.c_str(), &st));
+    EXPECT_FALSE(findHealthFault(harness.healthAt(steadyMs(4400)),
+                                 "mocap.vision.injection_suppressed", nullptr,
+                                 nullptr));
+    harness.mocapPoseAt(3.1, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(4440), 4.44);
+    EXPECT_TRUE(capture.waitForAtLeast(1u, 1u));
+  }
+}
+
+TEST(AirborneFreezeSuppression, RecreationClearsLatchOnConnectedDisarmed) {
+  const std::string id = "af_persist_disarm";
+  const std::string prefix = "/" + id;
+  const std::string latch_file =
+      StatusDemandHarness::latchFilePathForTest(id, prefix);
+  struct stat st {};
+  {
+    StatusDemandHarness harness(true, prefix + "/canonical", prefix + "/vision",
+                                {}, {}, 0.0, id, prefix, true);
+    ros::NodeHandle nh;
+    PoseTopicCapture capture(nh, prefix + "/canonical", prefix + "/vision",
+                             harness);
+    ASSERT_GE(harness.canonicalSubscriberCount(), 1u);
+    harness.stateAt(true, true, steadyMs(1000));
+    for (int i = 0; i < 10; ++i) {
+      const std::int64_t t_ms = 2000 + i * 40;
+      harness.mocapPoseAt(1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(t_ms),
+                          t_ms / 1000.0);
+    }
+    ASSERT_TRUE(capture.waitForAtLeast(9u, 9u));
+    harness.mocapPoseAt(2.2, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(2400), 2.40);
+  }
+  ASSERT_EQ(0, ::stat(latch_file.c_str(), &st));
+
+  StatusDemandHarness harness(true, prefix + "/canonical", prefix + "/vision",
+                              {}, {}, 0.0, id, prefix, true);
+  ros::NodeHandle nh;
+  PoseTopicCapture capture(nh, prefix + "/canonical", prefix + "/vision",
+                           harness);
+  ASSERT_GE(harness.canonicalSubscriberCount(), 1u);
+  harness.stateAt(true, false, steadyMs(3000));
+  EXPECT_NE(0, ::stat(latch_file.c_str(), &st));
+  EXPECT_FALSE(findHealthFault(harness.healthAt(steadyMs(3000)),
+                               "mocap.vision.injection_suppressed", nullptr,
+                               nullptr));
+  harness.mocapPoseAt(2.2, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(3040), 3.04);
+  EXPECT_TRUE(capture.waitForAtLeast(1u, 1u));
 }
 
 TEST(AirborneFreezeSuppression, LargePositionOrAttitudeJumpLatchesUntilDisarm) {
@@ -3044,8 +3343,42 @@ TEST(AirborneFreezeSuppression, DisabledFlagNeverSuppressesWhenArmed) {
 }
 } // namespace xgc_px4_multirotor_ros1_adapter
 
+namespace {
+class AirborneFreezeLatchTestEnv : public ::testing::Environment {
+public:
+  void SetUp() override {
+    char tmpl[] = "/tmp/xgc2-px4-latch-test.XXXXXX";
+    char *created = ::mkdtemp(tmpl);
+    if (created != nullptr) {
+      dir_ = created;
+      xgc_px4_multirotor_ros1_adapter::StatusDemandHarness::
+          setLatchDirectoryForTest(dir_);
+    }
+  }
+  void TearDown() override {
+    xgc_px4_multirotor_ros1_adapter::StatusDemandHarness::
+        clearInMemoryLatchesForTest();
+    xgc_px4_multirotor_ros1_adapter::StatusDemandHarness::
+        setLatchDirectoryForTest("");
+    if (dir_.empty()) return;
+    if (DIR *dir = ::opendir(dir_.c_str())) {
+      while (const struct dirent *entry = ::readdir(dir)) {
+        const std::string name(entry->d_name);
+        if (name == "." || name == "..") continue;
+        ::unlink((dir_ + "/" + name).c_str());
+      }
+      ::closedir(dir);
+    }
+    ::rmdir(dir_.c_str());
+  }
+private:
+  std::string dir_;
+};
+} // namespace
+
 int main(int argc, char **argv) {
   testing::InitGoogleTest(&argc, argv);
+  testing::AddGlobalTestEnvironment(new AirborneFreezeLatchTestEnv());
   ros::init(argc, argv, "px4_status_demand_test", ros::init_options::AnonymousName);
   const int result = RUN_ALL_TESTS();
   ros::shutdown();

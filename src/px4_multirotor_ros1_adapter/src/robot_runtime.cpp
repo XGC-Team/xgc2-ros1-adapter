@@ -2,14 +2,26 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <limits>
+#include <locale>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <ros/names.h>
 
@@ -32,6 +44,284 @@ std::string cleanTopicPart(const std::string &value) {
     --end;
   }
   return value.substr(begin, end - begin);
+}
+
+struct PersistedAirborneLatch {
+  double pos_jump_m = 0.0;
+  double att_jump_rad = 0.0;
+};
+
+std::string buildAirborneFreezeLatchKey(const std::string &robot_id,
+                                        const std::string &robot_namespace,
+                                        const std::string &profile_id) {
+  const std::string clean_ns = cleanTopicPart(robot_namespace);
+  return std::to_string(robot_id.size()) + ":" + robot_id + "|" +
+         std::to_string(clean_ns.size()) + ":" + clean_ns + "|" +
+         std::to_string(profile_id.size()) + ":" + profile_id;
+}
+
+std::string sha256Hex(const std::string &input) {
+  static constexpr std::array<std::uint32_t, 64> kRoundConstants = {
+      0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu,
+      0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u,
+      0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u,
+      0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+      0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u,
+      0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
+      0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
+      0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+      0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u,
+      0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u, 0x1e376c08u,
+      0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu,
+      0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+      0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+  std::array<std::uint32_t, 8> state = {
+      0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+  auto rotr = [](std::uint32_t value, unsigned bits) -> std::uint32_t {
+    return (value >> bits) | (value << (32u - bits));
+  };
+  std::vector<std::uint8_t> data(input.begin(), input.end());
+  const std::uint64_t bit_len = static_cast<std::uint64_t>(data.size()) * 8u;
+  data.push_back(0x80u);
+  while ((data.size() % 64u) != 56u) {
+    data.push_back(0x00u);
+  }
+  for (int shift = 56; shift >= 0; shift -= 8) {
+    data.push_back(static_cast<std::uint8_t>((bit_len >> shift) & 0xffu));
+  }
+  std::array<std::uint32_t, 64> w{};
+  for (std::size_t offset = 0; offset < data.size(); offset += 64u) {
+    for (std::size_t i = 0; i < 16u; ++i) {
+      w[i] = (static_cast<std::uint32_t>(data[offset + i * 4u]) << 24u) |
+             (static_cast<std::uint32_t>(data[offset + i * 4u + 1u]) << 16u) |
+             (static_cast<std::uint32_t>(data[offset + i * 4u + 2u]) << 8u) |
+             static_cast<std::uint32_t>(data[offset + i * 4u + 3u]);
+    }
+    for (std::size_t i = 16u; i < 64u; ++i) {
+      const std::uint32_t s0 =
+          rotr(w[i - 15u], 7u) ^ rotr(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
+      const std::uint32_t s1 =
+          rotr(w[i - 2u], 17u) ^ rotr(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
+      w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+    std::uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    std::uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+    for (std::size_t i = 0; i < 64u; ++i) {
+      const std::uint32_t s1 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
+      const std::uint32_t ch = (e & f) ^ ((~e) & g);
+      const std::uint32_t temp1 = h + s1 + ch + kRoundConstants[i] + w[i];
+      const std::uint32_t s0 = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u);
+      const std::uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      const std::uint32_t temp2 = s0 + maj;
+      h = g;
+      g = f;
+      f = e;
+      e = d + temp1;
+      d = c;
+      c = b;
+      b = a;
+      a = temp1 + temp2;
+    }
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+  }
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string hex;
+  hex.reserve(64u);
+  for (const std::uint32_t word : state) {
+    for (int shift = 28; shift >= 0; shift -= 4) {
+      hex.push_back(kHex[(word >> shift) & 0x0fu]);
+    }
+  }
+  return hex;
+}
+
+std::string readKernelBootId() {
+  std::ifstream file("/proc/sys/kernel/random/boot_id");
+  std::string raw;
+  if (!std::getline(file, raw)) {
+    return "unknown";
+  }
+  std::string clean;
+  clean.reserve(raw.size());
+  for (const unsigned char ch : raw) {
+    if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+        (ch >= 'A' && ch <= 'Z') || ch == '-') {
+      clean.push_back(static_cast<char>(ch));
+    }
+  }
+  return clean.empty() ? std::string("unknown") : clean;
+}
+
+struct AirborneFreezeLatchRegistry {
+  std::mutex mutex;
+  std::unordered_map<std::string, PersistedAirborneLatch> entries;
+  std::string boot_id = readKernelBootId();
+  std::string directory_override;
+  std::atomic<std::uint64_t> tmp_counter{0u};
+};
+
+AirborneFreezeLatchRegistry &airborneFreezeLatchRegistry() {
+  // Intentionally heap-allocated to avoid teardown ordering races on shutdown.
+  static auto *registry = new AirborneFreezeLatchRegistry();
+  return *registry;
+}
+
+std::string latchFilePathLocked(const AirborneFreezeLatchRegistry &registry,
+                                const std::string &key) {
+  std::string dir = registry.directory_override;
+  if (dir.empty()) {
+    const char *env_dir = std::getenv("XGC2_PX4_FREEZE_LATCH_DIR");
+    if (env_dir != nullptr && env_dir[0] != '\0') {
+      dir = env_dir;
+    } else {
+      dir = "/tmp";
+    }
+  }
+  while (dir.size() > 1u && dir.back() == '/') {
+    dir.pop_back();
+  }
+  return dir + "/xgc2-px4-vrpn-freeze-latch-" + registry.boot_id + "-" +
+         sha256Hex(key);
+}
+
+std::string formatLatchMetric(double value) {
+  if (!std::isfinite(value)) {
+    return "inf";
+  }
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out << std::setprecision(17) << value;
+  return out.str();
+}
+
+double parseLatchMetric(const std::string &token) {
+  if (token == "inf" || token == "+inf" || token == "-inf" || token == "nan") {
+    return std::numeric_limits<double>::infinity();
+  }
+  std::istringstream in(token);
+  in.imbue(std::locale::classic());
+  double value = 0.0;
+  in >> value;
+  if (!in || !in.eof()) {
+    return 0.0;
+  }
+  return value;
+}
+
+bool storePersistedAirborneLatch(const std::string &key,
+                                 const PersistedAirborneLatch &value) {
+  auto &registry = airborneFreezeLatchRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  registry.entries[key] = value;
+  const std::string final_path = latchFilePathLocked(registry, key);
+  const std::uint64_t seq =
+      registry.tmp_counter.fetch_add(1u, std::memory_order_relaxed);
+  const std::string tmp_path = final_path + ".tmp." +
+                               std::to_string(::getpid()) + "." +
+                               std::to_string(seq);
+  const int fd = ::open(
+      tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+      0600);
+  if (fd < 0) {
+    return false;
+  }
+  const std::string payload = "v1 " + formatLatchMetric(value.pos_jump_m) +
+                              " " + formatLatchMetric(value.att_jump_rad) +
+                              "\n";
+  const char *cursor = payload.data();
+  std::size_t remaining = payload.size();
+  while (remaining > 0u) {
+    const ssize_t written = ::write(fd, cursor, remaining);
+    if (written < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      ::close(fd);
+      ::unlink(tmp_path.c_str());
+      return false;
+    }
+    cursor += written;
+    remaining -= static_cast<std::size_t>(written);
+  }
+  const bool synced = (::fsync(fd) == 0);
+  const bool closed = (::close(fd) == 0);
+  if (!synced || !closed || ::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+    ::unlink(tmp_path.c_str());
+    return false;
+  }
+  return true;
+}
+
+bool loadPersistedAirborneLatch(const std::string &key,
+                                PersistedAirborneLatch *output) {
+  auto &registry = airborneFreezeLatchRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  const auto existing = registry.entries.find(key);
+  if (existing != registry.entries.end()) {
+    if (output != nullptr) {
+      *output = existing->second;
+    }
+    return true;
+  }
+  const std::string final_path = latchFilePathLocked(registry, key);
+  const int fd = ::open(final_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) {
+    return false;
+  }
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+      st.st_uid != ::geteuid()) {
+    ::close(fd);
+    return false;
+  }
+  char buffer[256];
+  std::size_t total = 0u;
+  while (total < sizeof(buffer) - 1u) {
+    const ssize_t count =
+        ::read(fd, buffer + total, sizeof(buffer) - 1u - total);
+    if (count < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    if (count == 0) {
+      break;
+    }
+    total += static_cast<std::size_t>(count);
+  }
+  ::close(fd);
+  buffer[total] = '\0';
+  PersistedAirborneLatch parsed;
+  std::istringstream in(buffer);
+  in.imbue(std::locale::classic());
+  std::string version, pos_tok, att_tok;
+  if (in >> version >> pos_tok >> att_tok && version == "v1") {
+    parsed.pos_jump_m = parseLatchMetric(pos_tok);
+    parsed.att_jump_rad = parseLatchMetric(att_tok);
+  }
+  // Fail closed when an owned per-boot latch file exists, even if truncated.
+  registry.entries[key] = parsed;
+  if (output != nullptr) {
+    *output = parsed;
+  }
+  return true;
+}
+
+void erasePersistedAirborneLatch(const std::string &key) {
+  auto &registry = airborneFreezeLatchRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  registry.entries.erase(key);
+  const std::string final_path = latchFilePathLocked(registry, key);
+  ::unlink(final_path.c_str());
 }
 
 template <typename RosVector>
@@ -1122,6 +1412,8 @@ RobotRuntime::RobotRuntime(ros::NodeHandle node_handle, std::string robot_id,
       publish_vision_(native_profile.publish_vision),
       airborne_freeze_suppress_enabled_(
           native_profile.airborne_freeze_suppress_enabled),
+      airborne_latch_key_(
+          buildAirborneFreezeLatchKey(robot_id_, robot_namespace_, profile_id_)),
       mocap_velocity_endpoint_(
           std::move(native_profile.mocap_velocity_endpoint)),
       mocap_acceleration_endpoint_(
@@ -1143,6 +1435,13 @@ RobotRuntime::RobotRuntime(ros::NodeHandle node_handle, std::string robot_id,
       publish_vision_
           ? xgc2_ros1_robot_adapter::VisionOutputState::kUnobserved
           : xgc2_ros1_robot_adapter::VisionOutputState::kDisabled;
+  if (restorePersistedAirborneLatchLocked()) {
+    ROS_WARN("[%s] Restored persisted airborne mocap rejection latch "
+             "(pos_jump=%.3fm, att_jump=%.3frad); canonical pose and "
+             "vision_pose remain latched off until connected disarm",
+             robot_id_.c_str(), airborne_latch_pos_jump_m_,
+             airborne_latch_att_jump_rad_);
+  }
 }
 
 RobotRuntime::~RobotRuntime() { Stop(); }
@@ -1263,14 +1562,26 @@ bool RobotRuntime::install(std::string *error) {
     }
     return false;
   }
+  bool restored_latch = false;
+  double restored_pos_jump_m = 0.0;
+  double restored_att_jump_rad = 0.0;
   {
     // Build all tracking state before any subscriber callback can observe it.
     // Shared ROS callbacks may start as soon as the first subscription is
     // registered, so installation holds the same mutex used by callbacks.
     std::lock_guard<std::mutex> lock(mutex_);
     resetArmedAndFreezeStateLocked();
+    restored_latch = restorePersistedAirborneLatchLocked();
+    restored_pos_jump_m = airborne_latch_pos_jump_m_;
+    restored_att_jump_rad = airborne_latch_att_jump_rad_;
     if (!installPx4(error))
       return false;
+  }
+  if (restored_latch) {
+    ROS_WARN("[%s] Active airborne mocap rejection latch preserved across "
+             "runtime install (pos_jump=%.3fm, att_jump=%.3frad); waiting for "
+             "connected disarm",
+             robot_id_.c_str(), restored_pos_jump_m, restored_att_jump_rad);
   }
   if (zenoh_localization_.enabled && !installZenohLocalization(error))
     return false;
@@ -1886,18 +2197,85 @@ void RobotRuntime::resetAirborneRepeatAccumulatorLocked() {
   airborne_repeat_ref_ = geometry_msgs::PoseStamped{};
 }
 
+void RobotRuntime::resetAirborneRecoveryAccumulatorLocked() {
+  airborne_recovery_count_ = 0u;
+  has_airborne_recovery_prev_pose_ = false;
+  airborne_recovery_prev_pose_ = geometry_msgs::PoseStamped{};
+}
+
 void RobotRuntime::resetAirborneFreezeStateLocked() {
   airborne_freeze_state_ = AirborneFreezeState::kPassThrough;
   suppressed_anchor_pose_ = geometry_msgs::PoseStamped{};
   airborne_latch_pos_jump_m_ = 0.0;
   airborne_latch_att_jump_rad_ = 0.0;
   resetAirborneRepeatAccumulatorLocked();
+  resetAirborneRecoveryAccumulatorLocked();
 }
 
 void RobotRuntime::resetArmedAndFreezeStateLocked() {
   has_armed_since_ = false;
   armed_since_ = SteadyTimePoint{};
   resetAirborneFreezeStateLocked();
+}
+
+bool RobotRuntime::latchAirborneFreezeLocked(double pos_jump_m,
+                                             double att_jump_rad) {
+  airborne_freeze_state_ = AirborneFreezeState::kLatchedUntilDisarm;
+  airborne_latch_pos_jump_m_ = pos_jump_m;
+  airborne_latch_att_jump_rad_ = att_jump_rad;
+  resetAirborneRepeatAccumulatorLocked();
+  resetAirborneRecoveryAccumulatorLocked();
+  if (!airborne_freeze_suppress_enabled_) {
+    return true;
+  }
+  return storePersistedAirborneLatch(airborne_latch_key_,
+                                     {pos_jump_m, att_jump_rad});
+}
+
+bool RobotRuntime::restorePersistedAirborneLatchLocked() {
+  if (!airborne_freeze_suppress_enabled_) {
+    return false;
+  }
+  PersistedAirborneLatch persisted;
+  if (!loadPersistedAirborneLatch(airborne_latch_key_, &persisted)) {
+    return false;
+  }
+  airborne_freeze_state_ = AirborneFreezeState::kLatchedUntilDisarm;
+  airborne_latch_pos_jump_m_ = persisted.pos_jump_m;
+  airborne_latch_att_jump_rad_ = persisted.att_jump_rad;
+  resetAirborneRepeatAccumulatorLocked();
+  resetAirborneRecoveryAccumulatorLocked();
+  return true;
+}
+
+void RobotRuntime::clearPersistedAirborneLatchLocked() {
+  if (!airborne_freeze_suppress_enabled_) {
+    return;
+  }
+  erasePersistedAirborneLatch(airborne_latch_key_);
+}
+
+void RobotRuntime::setAirborneFreezeLatchDirectoryForTest(
+    const std::string &directory) {
+  auto &registry = airborneFreezeLatchRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  registry.directory_override = directory;
+}
+
+void RobotRuntime::clearInMemoryAirborneFreezeLatchesForTest() {
+  auto &registry = airborneFreezeLatchRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  registry.entries.clear();
+}
+
+std::string RobotRuntime::airborneFreezeLatchFilePathForTest(
+    const std::string &robot_id, const std::string &robot_namespace,
+    const std::string &profile_id) {
+  auto &registry = airborneFreezeLatchRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  return latchFilePathLocked(
+      registry,
+      buildAirborneFreezeLatchKey(robot_id, robot_namespace, profile_id));
 }
 
 void RobotRuntime::mocapPoseCallback(
@@ -1926,6 +2304,7 @@ void RobotRuntime::mocapPoseCallbackAt(
   double log_repeat_duration_s = 0.0;
   bool log_smooth_recovery = false;
   bool log_latch_jump = false;
+  bool log_latch_persist_failed = false;
   double log_pos_jump_m = 0.0;
   double log_att_jump_rad = 0.0;
   {
@@ -1974,11 +2353,21 @@ void RobotRuntime::mocapPoseCallbackAt(
             ++sources_[state_vision_pose_channel].dropped_samples;
           }
         }
-      } else if (publish_vision_) {
-        // Keep active freeze suppression or recovery-jump latch intact and
-        // maintain silent EKF blackout without refreshing state.vision.pose.
-        vision_output_state_ =
-            xgc2_ros1_robot_adapter::VisionOutputState::kUnobserved;
+      } else {
+        if (airborne_freeze_state_ == AirborneFreezeState::kSuppressedFrozen &&
+            airborne_recovery_count_ > 0u) {
+          const double inf = std::numeric_limits<double>::infinity();
+          log_latch_persist_failed = !latchAirborneFreezeLocked(inf, inf);
+          log_latch_jump = true;
+          log_pos_jump_m = inf;
+          log_att_jump_rad = inf;
+        }
+        if (publish_vision_) {
+          // Keep active freeze suppression or recovery-jump latch intact and
+          // maintain silent EKF blackout without refreshing state.vision.pose.
+          vision_output_state_ =
+              xgc2_ros1_robot_adapter::VisionOutputState::kUnobserved;
+        }
       }
     } else {
       const auto prior_positioning = positioning_health_.evaluate(steady_now_s);
@@ -2038,32 +2427,66 @@ void RobotRuntime::mocapPoseCallbackAt(
         }
       } else if (airborne_freeze_state_ ==
                  AirborneFreezeState::kSuppressedFrozen) {
-        if (!posesRepeated7Dof(suppressed_anchor_pose_, projected)) {
+        const bool repeats_anchor =
+            posesRepeated7Dof(suppressed_anchor_pose_, projected);
+        const bool repeats_prev =
+            has_airborne_recovery_prev_pose_ &&
+            posesRepeated7Dof(airborne_recovery_prev_pose_, projected);
+        if (repeats_anchor || repeats_prev) {
+          // Still frozen or stuttering mid-recovery: keep the original anchor
+          // and last observed pose so continued repeats stay pinned at 0.
+          airborne_recovery_count_ = 0u;
+          airborne_recovery_prev_pose_ = projected;
+          has_airborne_recovery_prev_pose_ = true;
+        } else {
           const double pos_jump_m = positionDistanceMeters(
               suppressed_anchor_pose_.pose.position, projected.pose.position);
           const double att_jump_rad = quaternionAngularDistanceRad(
               suppressed_anchor_pose_.pose.orientation,
               projected.pose.orientation);
-          if (std::isfinite(pos_jump_m) && std::isfinite(att_jump_rad) &&
+          const bool anchor_ok =
+              std::isfinite(pos_jump_m) && std::isfinite(att_jump_rad) &&
               pos_jump_m <= kAirborneFreezeRecoveryMaxPosJumpM &&
-              att_jump_rad <= kAirborneFreezeRecoveryMaxAttJumpRad) {
-            resetAirborneFreezeStateLocked();
-            if (freeze_eligible) {
-              airborne_repeat_ref_ = projected;
-              airborne_repeat_first_steady_ = now;
-              airborne_repeat_count_ = 1u;
+              att_jump_rad <= kAirborneFreezeRecoveryMaxAttJumpRad;
+          bool step_ok = true;
+          double step_pos_m = 0.0;
+          double step_att_rad = 0.0;
+          if (airborne_recovery_count_ > 0u) {
+            step_pos_m = positionDistanceMeters(
+                airborne_recovery_prev_pose_.pose.position,
+                projected.pose.position);
+            step_att_rad = quaternionAngularDistanceRad(
+                airborne_recovery_prev_pose_.pose.orientation,
+                projected.pose.orientation);
+            step_ok =
+                std::isfinite(step_pos_m) && std::isfinite(step_att_rad) &&
+                step_pos_m <= kAirborneFreezeRecoveryMaxStepPosM &&
+                step_att_rad <= kAirborneFreezeRecoveryMaxStepAttRad;
+          }
+          if (anchor_ok && step_ok) {
+            airborne_recovery_prev_pose_ = projected;
+            has_airborne_recovery_prev_pose_ = true;
+            ++airborne_recovery_count_;
+            if (airborne_recovery_count_ >= kAirborneFreezeRecoveryFrames) {
+              resetAirborneFreezeStateLocked();
+              if (freeze_eligible) {
+                airborne_repeat_ref_ = projected;
+                airborne_repeat_first_steady_ = now;
+                airborne_repeat_count_ = 1u;
+              }
+              log_smooth_recovery = true;
+              log_pos_jump_m = pos_jump_m;
+              log_att_jump_rad = att_jump_rad;
             }
-            log_smooth_recovery = true;
-            log_pos_jump_m = pos_jump_m;
-            log_att_jump_rad = att_jump_rad;
           } else {
-            airborne_freeze_state_ = AirborneFreezeState::kLatchedUntilDisarm;
-            airborne_latch_pos_jump_m_ = pos_jump_m;
-            airborne_latch_att_jump_rad_ = att_jump_rad;
-            resetAirborneRepeatAccumulatorLocked();
+            const double reported_pos_m = anchor_ok ? step_pos_m : pos_jump_m;
+            const double reported_att_rad =
+                anchor_ok ? step_att_rad : att_jump_rad;
+            log_latch_persist_failed =
+                !latchAirborneFreezeLocked(reported_pos_m, reported_att_rad);
             log_latch_jump = true;
-            log_pos_jump_m = pos_jump_m;
-            log_att_jump_rad = att_jump_rad;
+            log_pos_jump_m = reported_pos_m;
+            log_att_jump_rad = reported_att_rad;
           }
         }
       }
@@ -2157,6 +2580,11 @@ void RobotRuntime::mocapPoseCallbackAt(
              "(pos_jump=%.3fm, att_jump=%.3frad); latching canonical pose and "
              "vision_pose output off until disarm",
              robot_id_.c_str(), log_pos_jump_m, log_att_jump_rad);
+    if (log_latch_persist_failed) {
+      ROS_WARN("[%s] Failed to persist airborne mocap rejection latch to tmpfs; "
+               "in-memory latch remains active for this process",
+               robot_id_.c_str());
+    }
   }
   // Canonical /uavN/pose MUST receive finite projected poses only; never write
   // Canonical Invalid NaN payloads onto the canonical topic consumed by DMPC.
@@ -2463,10 +2891,13 @@ void RobotRuntime::mavrosStateCallbackAt(
       log_cleared_on_disarm =
           airborne_freeze_state_ != AirborneFreezeState::kPassThrough;
       resetArmedAndFreezeStateLocked();
+      clearPersistedAirborneLatchLocked();
     } else {
       // Disconnected mid-air: keep armed_since_ and any active suppression or
-      // latch intact while clearing pre-trigger repeat accumulation.
+      // latch intact while clearing pre-trigger repeat and partial recovery
+      // accumulation.
       resetAirborneRepeatAccumulatorLocked();
+      resetAirborneRecoveryAccumulatorLocked();
     }
     if (channelRequired("state.health"))
       recordStateSourceLocked("state.health", true);

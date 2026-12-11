@@ -88,6 +88,10 @@ constexpr double kAirborneFreezeMaxDiff = 1.0e-10;
 constexpr double kAirborneFreezeRecoveryMaxPosJumpM = 0.50;
 constexpr double kAirborneFreezeRecoveryMaxAttJumpRad =
     30.0 * 3.14159265358979323846 / 180.0;
+constexpr std::size_t kAirborneFreezeRecoveryFrames = 5u;
+constexpr double kAirborneFreezeRecoveryMaxStepPosM = 0.25;
+constexpr double kAirborneFreezeRecoveryMaxStepAttRad =
+    15.0 * 3.14159265358979323846 / 180.0;
 
 bool posesRepeated7Dof(const geometry_msgs::PoseStamped &left,
                        const geometry_msgs::PoseStamped &right);
@@ -239,8 +243,18 @@ private:
   };
 
   void resetAirborneRepeatAccumulatorLocked();
+  void resetAirborneRecoveryAccumulatorLocked();
   void resetAirborneFreezeStateLocked();
   void resetArmedAndFreezeStateLocked();
+  bool latchAirborneFreezeLocked(double pos_jump_m, double att_jump_rad);
+  bool restorePersistedAirborneLatchLocked();
+  void clearPersistedAirborneLatchLocked();
+
+  static void setAirborneFreezeLatchDirectoryForTest(const std::string &directory);
+  static void clearInMemoryAirborneFreezeLatchesForTest();
+  static std::string airborneFreezeLatchFilePathForTest(
+      const std::string &robot_id, const std::string &robot_namespace,
+      const std::string &profile_id);
 
   void px4PoseCallback(const geometry_msgs::PoseStamped::ConstPtr &message);
   void mocapPoseCallback(const geometry_msgs::PoseStamped::ConstPtr &message,
@@ -324,6 +338,7 @@ private:
   const std::string vision_pose_endpoint_;
   const bool publish_vision_;
   const bool airborne_freeze_suppress_enabled_;
+  const std::string airborne_latch_key_;
   const std::string mocap_velocity_endpoint_;
   const std::string mocap_acceleration_endpoint_;
   const std::string canonical_pose_endpoint_;
@@ -371,6 +386,9 @@ private:
   SteadyTimePoint airborne_repeat_first_steady_{};
   std::size_t airborne_repeat_count_ = 0u;
   geometry_msgs::PoseStamped suppressed_anchor_pose_;
+  geometry_msgs::PoseStamped airborne_recovery_prev_pose_;
+  bool has_airborne_recovery_prev_pose_ = false;
+  std::size_t airborne_recovery_count_ = 0u;
   double airborne_latch_pos_jump_m_ = 0.0;
   double airborne_latch_att_jump_rad_ = 0.0;
   SteadyTimePoint mavros_extended_state_last_seen_{};
