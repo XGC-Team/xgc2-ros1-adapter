@@ -78,7 +78,19 @@ struct NativeProfileConfig {
   xgc2_ros1_robot_adapter::ZenohLocalizationConfig zenoh_localization;
   std::vector<std::string> allowed_modes;
   double max_vision_attitude_jump_rad = 1.0471975511965976;
+  bool airborne_freeze_suppress_enabled = false;
 };
+
+constexpr double kAirborneFreezeArmGraceSeconds = 1.0;
+constexpr std::size_t kAirborneFreezeMinFrames = 10u;
+constexpr double kAirborneFreezeMinDurationSeconds = 0.30;
+constexpr double kAirborneFreezeMaxDiff = 1.0e-10;
+constexpr double kAirborneFreezeRecoveryMaxPosJumpM = 0.50;
+constexpr double kAirborneFreezeRecoveryMaxAttJumpRad =
+    30.0 * 3.14159265358979323846 / 180.0;
+
+bool posesRepeated7Dof(const geometry_msgs::PoseStamped &left,
+                       const geometry_msgs::PoseStamped &right);
 
 double quaternionAngularDistanceRad(const geometry_msgs::Quaternion &left,
                                     const geometry_msgs::Quaternion &right);
@@ -220,9 +232,22 @@ private:
   const geometry_msgs::Quaternion *
   onlineFcOrientationLocked(SteadyTimePoint now, bool fc_online) const;
 
+  enum class AirborneFreezeState {
+    kPassThrough,
+    kSuppressedFrozen,
+    kLatchedUntilDisarm,
+  };
+
+  void resetAirborneRepeatAccumulatorLocked();
+  void resetAirborneFreezeStateLocked();
+  void resetArmedAndFreezeStateLocked();
+
   void px4PoseCallback(const geometry_msgs::PoseStamped::ConstPtr &message);
   void mocapPoseCallback(const geometry_msgs::PoseStamped::ConstPtr &message,
                          const xgc::v1::TimePoint *source_time = nullptr);
+  void mocapPoseCallbackAt(const geometry_msgs::PoseStamped::ConstPtr &message,
+                           const xgc::v1::TimePoint *source_time,
+                           SteadyTimePoint now, double steady_now_s);
   void zenohPoseCallback(const xgc2_ros1_robot_adapter::ZenohPoseSample &sample);
   bool installZenohLocalization(std::string *error);
   void mocapVelocityCallback(
@@ -242,6 +267,8 @@ private:
   void batteryCallback(const sensor_msgs::BatteryState::ConstPtr &message);
   void controllerStatusCallback(const std_msgs::String::ConstPtr &message);
   void mavrosStateCallback(const mavros_msgs::State::ConstPtr &message);
+  void mavrosStateCallbackAt(const mavros_msgs::State::ConstPtr &message,
+                             SteadyTimePoint now);
   void mavrosExtendedStateCallback(
       const mavros_msgs::ExtendedState::ConstPtr &message);
   void mavrosEstimatorStatusCallback(
@@ -296,6 +323,7 @@ private:
   const std::string mocap_endpoint_;
   const std::string vision_pose_endpoint_;
   const bool publish_vision_;
+  const bool airborne_freeze_suppress_enabled_;
   const std::string mocap_velocity_endpoint_;
   const std::string mocap_acceleration_endpoint_;
   const std::string canonical_pose_endpoint_;
@@ -335,6 +363,16 @@ private:
   bool has_local_setpoint_ = false;
   bool has_attitude_setpoint_ = false;
   SteadyTimePoint mavros_state_last_seen_{};
+  bool has_armed_since_ = false;
+  SteadyTimePoint armed_since_{};
+  AirborneFreezeState airborne_freeze_state_ =
+      AirborneFreezeState::kPassThrough;
+  geometry_msgs::PoseStamped airborne_repeat_ref_;
+  SteadyTimePoint airborne_repeat_first_steady_{};
+  std::size_t airborne_repeat_count_ = 0u;
+  geometry_msgs::PoseStamped suppressed_anchor_pose_;
+  double airborne_latch_pos_jump_m_ = 0.0;
+  double airborne_latch_att_jump_rad_ = 0.0;
   SteadyTimePoint mavros_extended_state_last_seen_{};
   SteadyTimePoint mavros_estimator_status_last_seen_{};
   geometry_msgs::PoseStamped::ConstPtr latest_pose_, latest_mocap_pose_;

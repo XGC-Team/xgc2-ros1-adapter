@@ -81,7 +81,8 @@ public:
                                const xgc2_ros1_robot_adapter::ZenohLocalizationConfig &zenoh = {},
                                double localization_delay_seconds = 0.0,
                                const std::string &robot_id = "r1",
-                               const std::string &prefix = "/demand_sources") {
+                               const std::string &prefix = "/demand_sources",
+                               bool airborne_freeze_suppress_enabled = false) {
     ros::NodeHandle node;
     std::set<std::string> channels{"state.pose", "state.mocap.pose", "state.vision.pose", "state.velocity",
         "state.mocap.velocity", "state.mocap.acceleration", "state.mocap.speed", "state.localization.error",
@@ -89,6 +90,7 @@ public:
         "setpoint.attitude", "diagnostic.fcu-link", "diagnostic.offboard-input", "diagnostic.stream-health"};
     NativeProfileConfig native;
     native.publish_vision = true;
+    native.airborne_freeze_suppress_enabled = airborne_freeze_suppress_enabled;
     native.localization = localization;
     native.localization_delay_seconds = localization_delay_seconds;
     native.zenoh_localization = zenoh;
@@ -178,6 +180,62 @@ public:
     mavros_msgs::EstimatorStatus::Ptr value(
         new mavros_msgs::EstimatorStatus(msg));
     runtime_->mavrosEstimatorStatusCallback(value);
+  }
+  void stateAt(bool connected, bool armed, SteadyTimePoint now,
+               const std::string &mode = "OFFBOARD") {
+    mavros_msgs::State::Ptr value(new mavros_msgs::State);
+    value->connected = connected;
+    value->armed = armed;
+    value->mode = mode;
+    runtime_->mavrosStateCallbackAt(value, now);
+  }
+  void mocapPoseAt(double x, double y, double z, double qx, double qy,
+                   double qz, double qw, SteadyTimePoint now,
+                   double steady_now_s,
+                   const ros::Time &stamp = ros::Time(12, 3)) {
+    geometry_msgs::PoseStamped::Ptr value(new geometry_msgs::PoseStamped);
+    value->header.frame_id = "world";
+    value->header.stamp = stamp;
+    value->pose.position.x = x;
+    value->pose.position.y = y;
+    value->pose.position.z = z;
+    value->pose.orientation.x = qx;
+    value->pose.orientation.y = qy;
+    value->pose.orientation.z = qz;
+    value->pose.orientation.w = qw;
+    runtime_->mocapPoseCallbackAt(value, nullptr, now, steady_now_s);
+  }
+  xgc::semantic::common::v1::VehicleHealth healthAt(SteadyTimePoint now) const {
+    std::lock_guard<std::mutex> lock(runtime_->mutex_);
+    return runtime_->healthLocked(now);
+  }
+  SteadyTimePoint visionSourceLastSeen() const {
+    std::lock_guard<std::mutex> lock(runtime_->mutex_);
+    const auto it = runtime_->sources_.find("state.vision.pose");
+    return it == runtime_->sources_.end() ? SteadyTimePoint{}
+                                          : it->second.last_seen;
+  }
+  bool hasVisionPose() const {
+    std::lock_guard<std::mutex> lock(runtime_->mutex_);
+    return runtime_->has_vision_pose_;
+  }
+  double latestVisionPoseX() const {
+    std::lock_guard<std::mutex> lock(runtime_->mutex_);
+    return runtime_->latest_vision_pose_.pose.position.x;
+  }
+  bool hasArmedSince() const {
+    std::lock_guard<std::mutex> lock(runtime_->mutex_);
+    return runtime_->has_armed_since_;
+  }
+  xgc2_ros1_robot_adapter::VisionOutputState visionOutputState() const {
+    std::lock_guard<std::mutex> lock(runtime_->mutex_);
+    return runtime_->vision_output_state_;
+  }
+  std::size_t canonicalSubscriberCount() const {
+    return runtime_->canonical_pose_publisher_.getNumSubscribers();
+  }
+  std::size_t visionSubscriberCount() const {
+    return runtime_->vision_pose_publisher_.getNumSubscribers();
   }
   void mocapPose(double x, double y, double z, double qx, double qy, double qz,
                  double qw, const ros::Time &stamp = ros::Time(12, 3)) {
@@ -2572,6 +2630,417 @@ TEST(StatusDemand, StaleCachedSnapshotsAreNotEmittedOnNewDemand) {
       source.messages().front().message().payload().value()));
   EXPECT_DOUBLE_EQ(9.0, fresh_snapshot.position().x());
   source.demand({});
+}
+
+namespace {
+
+SteadyTimePoint steadyMs(std::int64_t ms) {
+  return SteadyTimePoint(std::chrono::milliseconds(ms));
+}
+
+bool findHealthFault(const xgc::semantic::common::v1::VehicleHealth &health,
+                     const std::string &code, std::uint32_t *severity,
+                     std::string *summary) {
+  for (const auto &fault : health.faults()) {
+    if (fault.code() == code) {
+      if (severity != nullptr) *severity = fault.severity();
+      if (summary != nullptr) *summary = fault.summary();
+      return true;
+    }
+  }
+  return false;
+}
+
+struct PoseTopicCapture {
+  std::mutex mu;
+  std::vector<geometry_msgs::PoseStamped> canonical;
+  std::vector<geometry_msgs::PoseStamped> vision;
+  ros::Subscriber canonical_sub;
+  ros::Subscriber vision_sub;
+
+  PoseTopicCapture(ros::NodeHandle &nh, const std::string &canonical_topic,
+                   const std::string &vision_topic,
+                   const StatusDemandHarness &harness) {
+    canonical_sub = nh.subscribe<geometry_msgs::PoseStamped>(
+        canonical_topic, 128,
+        [this](const geometry_msgs::PoseStamped::ConstPtr &msg) {
+          std::lock_guard<std::mutex> lock(mu);
+          canonical.push_back(*msg);
+        });
+    vision_sub = nh.subscribe<geometry_msgs::PoseStamped>(
+        vision_topic, 128,
+        [this](const geometry_msgs::PoseStamped::ConstPtr &msg) {
+          std::lock_guard<std::mutex> lock(mu);
+          vision.push_back(*msg);
+        });
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline &&
+           (harness.canonicalSubscriberCount() < 1u ||
+            harness.visionSubscriberCount() < 1u)) {
+      ros::spinOnce();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+
+  bool waitForAtLeast(std::size_t canonical_count, std::size_t vision_count,
+                      int timeout_ms = 1000) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+      ros::spinOnce();
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        if (canonical.size() >= canonical_count &&
+            vision.size() >= vision_count) {
+          return true;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ros::spinOnce();
+    std::lock_guard<std::mutex> lock(mu);
+    return canonical.size() >= canonical_count && vision.size() >= vision_count;
+  }
+
+  void settle(int duration_ms = 40) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(duration_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+      ros::spinOnce();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+
+  std::pair<std::size_t, std::size_t> counts() {
+    std::lock_guard<std::mutex> lock(mu);
+    return {canonical.size(), vision.size()};
+  }
+
+  void clear() {
+    std::lock_guard<std::mutex> lock(mu);
+    canonical.clear();
+    vision.clear();
+  }
+};
+
+geometry_msgs::Quaternion yawQuaternionDeg(double deg) {
+  constexpr double kPi = 3.14159265358979323846;
+  const double half = (deg * kPi / 180.0) * 0.5;
+  geometry_msgs::Quaternion q;
+  q.z = std::sin(half);
+  q.w = std::cos(half);
+  return q;
+}
+
+} // namespace
+
+TEST(AirborneFreezeSuppression, DisarmedPhysicalPassesRepeatedFrames) {
+  const std::string prefix = "/airborne_freeze_disarmed";
+  StatusDemandHarness harness(true, prefix + "/canonical", prefix + "/vision",
+                              {}, {}, 0.0, "af_disarmed", prefix, true);
+  ros::NodeHandle nh;
+  PoseTopicCapture capture(nh, prefix + "/canonical", prefix + "/vision",
+                           harness);
+  ASSERT_GE(harness.canonicalSubscriberCount(), 1u);
+  ASSERT_GE(harness.visionSubscriberCount(), 1u);
+
+  harness.stateAt(true, false, steadyMs(1000));
+  for (int i = 0; i < 20; ++i) {
+    const std::int64_t t_ms = 1000 + i * 40;
+    harness.mocapPoseAt(1.0, 2.0, 0.2, 0.0, 0.0, 0.0, 1.0, steadyMs(t_ms),
+                        t_ms / 1000.0);
+  }
+  EXPECT_TRUE(capture.waitForAtLeast(20u, 20u));
+  EXPECT_FALSE(findHealthFault(harness.healthAt(steadyMs(1760)),
+                               "mocap.vision.injection_suppressed", nullptr,
+                               nullptr));
+}
+
+TEST(AirborneFreezeSuppression, PreArmAndArmGraceDoNotTripPrematurely) {
+  const std::string prefix = "/airborne_freeze_grace";
+  StatusDemandHarness harness(true, prefix + "/canonical", prefix + "/vision",
+                              {}, {}, 0.0, "af_grace", prefix, true);
+  ros::NodeHandle nh;
+  PoseTopicCapture capture(nh, prefix + "/canonical", prefix + "/vision",
+                           harness);
+  ASSERT_GE(harness.canonicalSubscriberCount(), 1u);
+
+  // Pre-arm identical frames must not accumulate toward airborne freeze.
+  harness.stateAt(true, false, steadyMs(0));
+  for (int i = 0; i < 15; ++i) {
+    const std::int64_t t_ms = i * 40;
+    harness.mocapPoseAt(1.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0, steadyMs(t_ms),
+                        t_ms / 1000.0);
+  }
+  // Arm at t = 1.000 s; repeats inside the 1.0 s grace window must pass.
+  harness.stateAt(true, true, steadyMs(1000));
+  for (int i = 0; i < 15; ++i) {
+    const std::int64_t t_ms = 1040 + i * 60; // up to 1.880 s (< 2.000 s)
+    harness.mocapPoseAt(1.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0, steadyMs(t_ms),
+                        t_ms / 1000.0);
+  }
+  // Immediately at t = 2.000 s (elapsed == 1.0 s): 9 frames spanning 0.32 s
+  // (< 10 frames) must still pass.
+  for (int i = 0; i < 9; ++i) {
+    const std::int64_t t_ms = 2000 + i * 40; // 2.000 s .. 2.320 s
+    harness.mocapPoseAt(1.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0, steadyMs(t_ms),
+                        t_ms / 1000.0);
+  }
+  // Distinct pose resets accumulator; 10 frames spanning 0.27 s (< 0.30 s) must pass.
+  for (int i = 0; i < 10; ++i) {
+    const std::int64_t t_ms = 2400 + i * 30; // 2.400 s .. 2.670 s
+    harness.mocapPoseAt(1.2, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0, steadyMs(t_ms),
+                        t_ms / 1000.0);
+  }
+  // Invalid frame while in kPassThrough resets the accumulator so the next
+  // single repeated frame at +0.40 s does not trip.
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  harness.mocapPoseAt(nan, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0, steadyMs(2700), 2.70);
+  harness.mocapPoseAt(1.2, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0, steadyMs(2800), 2.80);
+
+  // 15 + 15 + 9 + 10 + 1 = 50 canonical poses (+ 1 invalid NaN on vision_pose).
+  EXPECT_TRUE(capture.waitForAtLeast(50u, 51u));
+  EXPECT_FALSE(findHealthFault(harness.healthAt(steadyMs(2800)),
+                               "mocap.vision.injection_suppressed", nullptr,
+                               nullptr));
+}
+
+TEST(AirborneFreezeSuppression, SuppressesAirborneFreezeAndPreservesRawTelemetry) {
+  const std::string prefix = "/airborne_freeze_active";
+  StatusDemandHarness harness(true, prefix + "/canonical", prefix + "/vision",
+                              {}, {}, 0.0, "af_active", prefix, true);
+  harness.demand({"state.mocap.pose", "state.vision.pose"});
+  ros::NodeHandle nh;
+  PoseTopicCapture capture(nh, prefix + "/canonical", prefix + "/vision",
+                           harness);
+  ASSERT_GE(harness.canonicalSubscriberCount(), 1u);
+
+  const auto base_tp =
+      std::chrono::steady_clock::now() - std::chrono::milliseconds(2640);
+  const double base_s =
+      xgc2_ros1_robot_adapter::monotonicPositioningNowSeconds() - 2.64;
+  auto at_tp = [&](std::int64_t ms) {
+    return base_tp + std::chrono::milliseconds(ms);
+  };
+  auto at_s = [&](std::int64_t ms) { return base_s + ms / 1000.0; };
+
+  const auto q = yawQuaternionDeg(15.0);
+  harness.stateAt(true, true, at_tp(1000));
+  // 9 frames post-grace spanning 0.32 s pass through (frame 9 at t = 2.32 s).
+  for (int i = 0; i < 9; ++i) {
+    const std::int64_t t_ms = 2000 + i * 40;
+    const double sign = (i % 2 == 0) ? 1.0 : -1.0; // -q equals same orientation
+    harness.mocapPoseAt(1.5, -0.5, 1.2, 0.0, 0.0, sign * q.z, sign * q.w,
+                        at_tp(t_ms), at_s(t_ms));
+  }
+  ASSERT_TRUE(capture.waitForAtLeast(9u, 9u));
+  const SteadyTimePoint last_vision_seen = harness.visionSourceLastSeen();
+  ASSERT_EQ(at_tp(2320), last_vision_seen);
+  ASSERT_TRUE(harness.hasVisionPose());
+  ASSERT_DOUBLE_EQ(1.5, harness.latestVisionPoseX());
+
+  capture.clear();
+  harness.clearMessages();
+  // Frame 10 at t = 2.36 s (count == 10, duration == 0.36 s >= 0.30 s) trips suppression.
+  for (int i = 9; i < 15; ++i) {
+    const std::int64_t t_ms = 2000 + i * 40; // 2.36 s .. 2.56 s
+    const double sign = (i % 2 == 0) ? 1.0 : -1.0;
+    harness.mocapPoseAt(1.5, -0.5, 1.2, 0.0, 0.0, sign * q.z, sign * q.w,
+                        at_tp(t_ms), at_s(t_ms));
+  }
+  // Invalid frame while suppressed keeps silent blackout (no NaN published)
+  // and does not report publishing Canonical Invalid vision pose in summary.
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  harness.mocapPoseAt(nan, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, at_tp(2600), at_s(2600));
+  harness.stateAt(true, true, at_tp(2600));
+  EXPECT_EQ(std::string::npos,
+            harness.healthAt(at_tp(2600)).summary().find("Canonical Invalid"));
+  EXPECT_NE(std::string::npos,
+            harness.healthAt(at_tp(2600)).summary().find("suppressing"));
+  // Restore identical finite frame at 2.64 s so positioning reports FROZEN.
+  harness.mocapPoseAt(1.5, -0.5, 1.2, 0.0, 0.0, q.z, q.w, at_tp(2640), at_s(2640));
+  capture.settle();
+  EXPECT_EQ(std::make_pair(std::size_t{0u}, std::size_t{0u}), capture.counts());
+  EXPECT_EQ(last_vision_seen, harness.visionSourceLastSeen());
+  EXPECT_TRUE(harness.hasVisionPose());
+  EXPECT_DOUBLE_EQ(1.5, harness.latestVisionPoseX());
+  EXPECT_EQ(xgc2_ros1_robot_adapter::VisionOutputState::kUnobserved,
+            harness.visionOutputState());
+
+  // Raw state.mocap.pose telemetry continued emitting while state.vision.pose did not.
+  std::size_t mocap_emits = 0u;
+  std::size_t vision_emits = 0u;
+  for (const auto &msg : harness.messages()) {
+    if (msg.channel_id() == "state.mocap.pose") ++mocap_emits;
+    if (msg.channel_id() == "state.vision.pose") ++vision_emits;
+  }
+  EXPECT_GT(mocap_emits, 0u);
+  EXPECT_EQ(0u, vision_emits);
+
+  // Fresh demand for state.vision.pose while suppressed must not replay snapshot.
+  harness.demand({"state.mocap.pose"});
+  harness.clearMessages();
+  harness.demand({"state.mocap.pose", "state.vision.pose"});
+  for (const auto &msg : harness.messages()) {
+    EXPECT_NE("state.vision.pose", msg.channel_id());
+  }
+
+  harness.stateAt(true, true, at_tp(2640));
+  const auto health = harness.healthAt(at_tp(2640));
+  EXPECT_EQ(xgc::semantic::common::v1::PositioningHealth::POSITIONING_STATE_FROZEN,
+            health.positioning().state());
+  std::uint32_t severity = 0u;
+  std::string summary;
+  ASSERT_TRUE(findHealthFault(health, "mocap.vision.injection_suppressed",
+                              &severity, &summary));
+  EXPECT_EQ(2u, severity);
+  EXPECT_NE(std::string::npos, summary.find("freeze"));
+  EXPECT_EQ(std::string::npos, summary.find("latched"));
+}
+
+TEST(AirborneFreezeSuppression, SmoothRecoveryWithinBoundsResumesAndClearsFault) {
+  const std::string prefix = "/airborne_freeze_recover";
+  StatusDemandHarness harness(true, prefix + "/canonical", prefix + "/vision",
+                              {}, {}, 0.0, "af_recover", prefix, true);
+  ros::NodeHandle nh;
+  PoseTopicCapture capture(nh, prefix + "/canonical", prefix + "/vision",
+                           harness);
+  ASSERT_GE(harness.canonicalSubscriberCount(), 1u);
+
+  harness.stateAt(true, true, steadyMs(1000));
+  for (int i = 0; i < 10; ++i) {
+    const std::int64_t t_ms = 2000 + i * 40;
+    harness.mocapPoseAt(1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(t_ms),
+                        t_ms / 1000.0);
+  }
+  ASSERT_TRUE(capture.waitForAtLeast(9u, 9u));
+  capture.settle();
+  ASSERT_EQ(std::make_pair(std::size_t{9u}, std::size_t{9u}), capture.counts());
+  ASSERT_TRUE(findHealthFault(harness.healthAt(steadyMs(2360)),
+                              "mocap.vision.injection_suppressed", nullptr,
+                              nullptr));
+
+  capture.clear();
+  const auto q_ok = yawQuaternionDeg(20.0); // <= 30 deg
+  harness.mocapPoseAt(1.40, 0.0, 1.0, 0.0, 0.0, q_ok.z, q_ok.w, steadyMs(2400),
+                      2.40); // 0.40 m <= 0.50 m
+  EXPECT_TRUE(capture.waitForAtLeast(1u, 1u));
+  EXPECT_EQ(xgc2_ros1_robot_adapter::VisionOutputState::kPublishingValid,
+            harness.visionOutputState());
+  EXPECT_FALSE(findHealthFault(harness.healthAt(steadyMs(2400)),
+                               "mocap.vision.injection_suppressed", nullptr,
+                               nullptr));
+}
+
+TEST(AirborneFreezeSuppression, LargePositionOrAttitudeJumpLatchesUntilDisarm) {
+  struct Case {
+    const char *name;
+    double jump_x;
+    double jump_yaw_deg;
+  };
+  const Case cases[] = {
+      {"pos", 1.55, 0.0},  // 0.55 m > 0.50 m, 0 deg
+      {"att", 1.00, 35.0}, // 0.00 m, 35 deg > 30 deg
+  };
+  for (const auto &tc : cases) {
+    SCOPED_TRACE(tc.name);
+    const std::string prefix = std::string("/airborne_freeze_latch_") + tc.name;
+    StatusDemandHarness harness(true, prefix + "/canonical", prefix + "/vision",
+                                {}, {}, 0.0, std::string("af_latch_") + tc.name,
+                                prefix, true);
+    ros::NodeHandle nh;
+    PoseTopicCapture capture(nh, prefix + "/canonical", prefix + "/vision",
+                             harness);
+    ASSERT_GE(harness.canonicalSubscriberCount(), 1u);
+
+    harness.stateAt(true, true, steadyMs(1000));
+    for (int i = 0; i < 10; ++i) {
+      const std::int64_t t_ms = 2000 + i * 40;
+      harness.mocapPoseAt(1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(t_ms),
+                          t_ms / 1000.0);
+    }
+    ASSERT_TRUE(capture.waitForAtLeast(9u, 9u));
+    capture.settle();
+    capture.clear();
+
+    const auto q_jump = yawQuaternionDeg(tc.jump_yaw_deg);
+    harness.mocapPoseAt(tc.jump_x, 0.0, 1.0, 0.0, 0.0, q_jump.z, q_jump.w,
+                        steadyMs(2400), 2.40);
+    // Returning strictly to the anchor pose must NOT clear the latch.
+    harness.mocapPoseAt(1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(2440), 2.44);
+    // Invalid frame must NOT clear the latch or publish NaN.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    harness.mocapPoseAt(nan, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(2480), 2.48);
+    // Disconnected MAVROS state must preserve armed_since_ and the latch.
+    harness.stateAt(false, false, steadyMs(2520));
+    EXPECT_TRUE(harness.hasArmedSince());
+    harness.mocapPoseAt(1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(2560), 2.56);
+    capture.settle();
+    EXPECT_EQ(std::make_pair(std::size_t{0u}, std::size_t{0u}), capture.counts());
+
+    std::uint32_t severity = 0u;
+    std::string summary;
+    ASSERT_TRUE(findHealthFault(harness.healthAt(steadyMs(2560)),
+                                "mocap.vision.injection_suppressed", &severity,
+                                &summary));
+    EXPECT_EQ(2u, severity);
+    EXPECT_NE(std::string::npos, summary.find("latched"));
+    EXPECT_NE(std::string::npos, summary.find("pos_jump_m="));
+    EXPECT_NE(std::string::npos, summary.find("att_jump_rad="));
+
+    // Confirmed connected && !armed clears armed_since_ and latch.
+    harness.stateAt(true, false, steadyMs(2600));
+    EXPECT_FALSE(harness.hasArmedSince());
+    EXPECT_FALSE(findHealthFault(harness.healthAt(steadyMs(2600)),
+                                 "mocap.vision.injection_suppressed", nullptr,
+                                 nullptr));
+    harness.mocapPoseAt(1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(2640), 2.64);
+    EXPECT_TRUE(capture.waitForAtLeast(1u, 1u));
+  }
+}
+
+TEST(AirborneFreezeSuppression, DisconnectedNeverEntersNewSuppression) {
+  const std::string prefix = "/airborne_freeze_disc";
+  StatusDemandHarness harness(true, prefix + "/canonical", prefix + "/vision",
+                              {}, {}, 0.0, "af_disc", prefix, true);
+  ros::NodeHandle nh;
+  PoseTopicCapture capture(nh, prefix + "/canonical", prefix + "/vision",
+                           harness);
+  ASSERT_GE(harness.canonicalSubscriberCount(), 1u);
+
+  harness.stateAt(true, true, steadyMs(1000));
+  harness.stateAt(false, true, steadyMs(1500));
+  for (int i = 0; i < 15; ++i) {
+    const std::int64_t t_ms = 2100 + i * 40;
+    harness.mocapPoseAt(1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(t_ms),
+                        t_ms / 1000.0);
+  }
+  EXPECT_TRUE(capture.waitForAtLeast(15u, 15u));
+  EXPECT_FALSE(findHealthFault(harness.healthAt(steadyMs(2660)),
+                               "mocap.vision.injection_suppressed", nullptr,
+                               nullptr));
+}
+
+TEST(AirborneFreezeSuppression, DisabledFlagNeverSuppressesWhenArmed) {
+  const std::string prefix = "/airborne_freeze_disabled";
+  StatusDemandHarness harness(true, prefix + "/canonical", prefix + "/vision",
+                              {}, {}, 0.0, "af_disabled", prefix, false);
+  ros::NodeHandle nh;
+  PoseTopicCapture capture(nh, prefix + "/canonical", prefix + "/vision",
+                           harness);
+  ASSERT_GE(harness.canonicalSubscriberCount(), 1u);
+
+  harness.stateAt(true, true, steadyMs(1000));
+  for (int i = 0; i < 20; ++i) {
+    const std::int64_t t_ms = 2100 + i * 40;
+    harness.mocapPoseAt(1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, steadyMs(t_ms),
+                        t_ms / 1000.0);
+  }
+  EXPECT_TRUE(capture.waitForAtLeast(20u, 20u));
+  EXPECT_FALSE(findHealthFault(harness.healthAt(steadyMs(2860)),
+                               "mocap.vision.injection_suppressed", nullptr,
+                               nullptr));
 }
 } // namespace xgc_px4_multirotor_ros1_adapter
 

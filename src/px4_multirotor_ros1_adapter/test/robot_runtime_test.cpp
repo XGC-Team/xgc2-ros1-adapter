@@ -480,6 +480,7 @@ TEST(InstalledProfile, BuildsEveryNativeEndpointAndPolicyFromTheDescriptor) {
   EXPECT_DOUBLE_EQ(3.0, native.reboot_state_timeout_seconds);
   EXPECT_DOUBLE_EQ(5.0, native.maximum_operation_timeout_seconds);
   EXPECT_TRUE(native.publish_vision);
+  EXPECT_TRUE(native.airborne_freeze_suppress_enabled);
   EXPECT_EQ(
       (std::vector<std::string>{"OFFBOARD", "POSCTL", "ALTCTL", "STABILIZED"}),
       native.allowed_modes);
@@ -496,7 +497,16 @@ TEST(InstalledProfile, BuildsEveryNativeEndpointAndPolicyFromTheDescriptor) {
                                         &vision_pose));
   EXPECT_STREQ("px4.vision-pose", vision_pose.processor);
   EXPECT_EQ(1u, vision_pose.endpoint_count);
-  EXPECT_EQ(4u, vision_pose.policy_count);
+  EXPECT_EQ(5u, vision_pose.policy_count);
+  bool injection_gate_enabled = true;
+  ASSERT_TRUE(contract::channelPolicyBoolean(
+      vision_pose, "injection_gate_enabled", &injection_gate_enabled));
+  EXPECT_FALSE(injection_gate_enabled);
+  bool airborne_freeze_suppress_enabled = false;
+  ASSERT_TRUE(contract::channelPolicyBoolean(
+      vision_pose, "airborne_freeze_suppress_enabled",
+      &airborne_freeze_suppress_enabled));
+  EXPECT_TRUE(airborne_freeze_suppress_enabled);
 }
 
 TEST(SetpointDiagnostics, HonorsEveryMavrosTypeMaskBit) {
@@ -661,8 +671,10 @@ TEST(InstalledProfile, LoadsVisionPolicyAndEstimatorStatusForVrpnProfiles) {
     if (profile_id == "px4-multirotor.physical.vrpn") {
       EXPECT_EQ("/uav1/mavros/estimator_status",
                 native.estimator_status_endpoint);
+      EXPECT_TRUE(native.airborne_freeze_suppress_enabled);
     } else {
       EXPECT_TRUE(native.estimator_status_endpoint.empty());
+      EXPECT_FALSE(native.airborne_freeze_suppress_enabled);
     }
   }
 
@@ -676,6 +688,7 @@ TEST(InstalledProfile, LoadsVisionPolicyAndEstimatorStatusForVrpnProfiles) {
       << zenoh_error;
   EXPECT_TRUE(zenoh_native.zenoh_localization.enabled);
   EXPECT_TRUE(zenoh_native.publish_vision);
+  EXPECT_TRUE(zenoh_native.airborne_freeze_suppress_enabled);
   EXPECT_EQ("/uav1/mavros/estimator_status",
             zenoh_native.estimator_status_endpoint);
 
@@ -692,6 +705,7 @@ TEST(InstalledProfile, LoadsVisionPolicyAndEstimatorStatusForVrpnProfiles) {
   ASSERT_TRUE(BuildNativeProfileConfig(xsim_config, &xsim_native, &xsim_error))
       << xsim_error;
   EXPECT_FALSE(xsim_native.publish_vision);
+  EXPECT_FALSE(xsim_native.airborne_freeze_suppress_enabled);
   EXPECT_TRUE(xsim_native.estimator_status_endpoint.empty());
 }
 
@@ -731,6 +745,49 @@ TEST(QuaternionDistance, HandlesSignFlipAndDegenerateQuaternions) {
   geometry_msgs::Quaternion zero_q;
   zero_q.w = 0.0;
   EXPECT_TRUE(std::isinf(quaternionAngularDistanceRad(identity, zero_q)));
+}
+
+TEST(PosesRepeated7Dof, ComparesPositionAndSignAlignedQuaternion) {
+  geometry_msgs::PoseStamped base;
+  base.pose.position.x = 1.0;
+  base.pose.position.y = -2.0;
+  base.pose.position.z = 0.5;
+  base.pose.orientation.z = std::sin(0.25);
+  base.pose.orientation.w = std::cos(0.25);
+
+  EXPECT_TRUE(posesRepeated7Dof(base, base));
+
+  auto negated = base;
+  negated.pose.orientation.x = -base.pose.orientation.x;
+  negated.pose.orientation.y = -base.pose.orientation.y;
+  negated.pose.orientation.z = -base.pose.orientation.z;
+  negated.pose.orientation.w = -base.pose.orientation.w;
+  EXPECT_TRUE(posesRepeated7Dof(base, negated));
+
+  auto within_tol = base;
+  within_tol.pose.position.x += 0.5e-10;
+  EXPECT_TRUE(posesRepeated7Dof(base, within_tol));
+
+  auto moved_pos = base;
+  moved_pos.pose.position.y += 2.0e-10;
+  EXPECT_FALSE(posesRepeated7Dof(base, moved_pos));
+
+  auto moved_quat = negated;
+  moved_quat.pose.orientation.z += 2.0e-10;
+  EXPECT_FALSE(posesRepeated7Dof(base, moved_quat));
+
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  auto nan_pos_y = base;
+  nan_pos_y.pose.position.y = nan;
+  EXPECT_FALSE(posesRepeated7Dof(base, nan_pos_y));
+
+  auto nan_quat_x = base;
+  nan_quat_x.pose.orientation.x = nan;
+  EXPECT_FALSE(posesRepeated7Dof(base, nan_quat_x));
+
+  auto inf_pos_z = base;
+  inf_pos_z.pose.position.z = std::numeric_limits<double>::infinity();
+  EXPECT_FALSE(posesRepeated7Dof(base, inf_pos_z));
 }
 
 } // namespace

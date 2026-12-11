@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <iomanip>
 #include <limits>
 #include <regex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -475,6 +477,35 @@ double quaternionAngularDistanceRad(const geometry_msgs::Quaternion &left,
   return 2.0 * std::acos(clamped);
 }
 
+bool posesRepeated7Dof(const geometry_msgs::PoseStamped &left,
+                       const geometry_msgs::PoseStamped &right) {
+  const auto &lp = left.pose.position;
+  const auto &rp = right.pose.position;
+  const auto &lq = left.pose.orientation;
+  const auto &rq = right.pose.orientation;
+  const double dot =
+      lq.x * rq.x + lq.y * rq.y + lq.z * rq.z + lq.w * rq.w;
+  if (!std::isfinite(dot)) {
+    return false;
+  }
+  const double sign = dot < 0.0 ? -1.0 : 1.0;
+  const double diffs[7] = {
+      std::abs(lp.x - rp.x),
+      std::abs(lp.y - rp.y),
+      std::abs(lp.z - rp.z),
+      std::abs(lq.x - sign * rq.x),
+      std::abs(lq.y - sign * rq.y),
+      std::abs(lq.z - sign * rq.z),
+      std::abs(lq.w - sign * rq.w),
+  };
+  for (const double d : diffs) {
+    if (!std::isfinite(d) || d > kAirborneFreezeMaxDiff) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool BuildNativeProfileConfig(
     const xgc2_ros1_robot_adapter::RobotConfig &config,
     NativeProfileConfig *output, std::string *error) {
@@ -632,13 +663,19 @@ bool BuildNativeProfileConfig(
                  config.profile_id == "px4-multirotor.physical.vrpn"
              ? 1u
              : 0u);
+    const auto policy_count =
+        binding.policy_count +
+        (id == "state.vision.pose" &&
+                 config.profile_id == "px4-multirotor.physical.vrpn"
+             ? 1u
+             : 0u);
     contract::ChannelMetadata channel{};
     if (!InstalledContract().channelMetadata(config.profile_id, binding.id, &channel) ||
         channel.kind != binding.kind ||
         std::string(channel.processor) != binding.processor ||
         channel.output_message_id == 0u ||
         channel.endpoint_count != endpoint_count ||
-        channel.policy_count != binding.policy_count ||
+        channel.policy_count != policy_count ||
         (channel.observes_count > 0u) != binding.observes) {
       return fail(error, std::string("PX4 native channel binding drifted: ") +
                              binding.id);
@@ -945,6 +982,22 @@ bool BuildNativeProfileConfig(
       return fail(error, "PX4 vision attitude divergence threshold is invalid");
     }
     candidate.max_vision_attitude_jump_rad = max_vision_attitude_jump_rad;
+    bool airborne_freeze_suppress_enabled = false;
+    const bool require_freeze_flag =
+        config.profile_id == "px4-multirotor.physical.vrpn";
+    const bool has_freeze_flag =
+        contract::channelPolicy(vision_pose,
+                                "airborne_freeze_suppress_enabled") != nullptr;
+    if (require_freeze_flag || has_freeze_flag) {
+      if (!contract::channelPolicyBoolean(
+              vision_pose, "airborne_freeze_suppress_enabled",
+              &airborne_freeze_suppress_enabled)) {
+        return fail(error,
+                    "PX4 airborne freeze suppression policy is invalid");
+      }
+    }
+    candidate.airborne_freeze_suppress_enabled =
+        airborne_freeze_suppress_enabled;
   }
 
   *output = std::move(candidate);
@@ -1067,6 +1120,8 @@ RobotRuntime::RobotRuntime(ros::NodeHandle node_handle, std::string robot_id,
       mocap_endpoint_(std::move(native_profile.mocap_endpoint)),
       vision_pose_endpoint_(std::move(native_profile.vision_pose_endpoint)),
       publish_vision_(native_profile.publish_vision),
+      airborne_freeze_suppress_enabled_(
+          native_profile.airborne_freeze_suppress_enabled),
       mocap_velocity_endpoint_(
           std::move(native_profile.mocap_velocity_endpoint)),
       mocap_acceleration_endpoint_(
@@ -1187,6 +1242,7 @@ void RobotRuntime::Stop() {
   vision_pose_publisher_.shutdown();
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    resetArmedAndFreezeStateLocked();
     stop_complete_ = true;
   }
   callbacks_idle_.notify_all();
@@ -1212,6 +1268,7 @@ bool RobotRuntime::install(std::string *error) {
     // Shared ROS callbacks may start as soon as the first subscription is
     // registered, so installation holds the same mutex used by callbacks.
     std::lock_guard<std::mutex> lock(mutex_);
+    resetArmedAndFreezeStateLocked();
     if (!installPx4(error))
       return false;
   }
@@ -1823,22 +1880,54 @@ void RobotRuntime::zenohAccelerationCallback(
   mocapAccelerationCallback(message, &report_time);
 }
 
+void RobotRuntime::resetAirborneRepeatAccumulatorLocked() {
+  airborne_repeat_count_ = 0u;
+  airborne_repeat_first_steady_ = SteadyTimePoint{};
+  airborne_repeat_ref_ = geometry_msgs::PoseStamped{};
+}
+
+void RobotRuntime::resetAirborneFreezeStateLocked() {
+  airborne_freeze_state_ = AirborneFreezeState::kPassThrough;
+  suppressed_anchor_pose_ = geometry_msgs::PoseStamped{};
+  airborne_latch_pos_jump_m_ = 0.0;
+  airborne_latch_att_jump_rad_ = 0.0;
+  resetAirborneRepeatAccumulatorLocked();
+}
+
+void RobotRuntime::resetArmedAndFreezeStateLocked() {
+  has_armed_since_ = false;
+  armed_since_ = SteadyTimePoint{};
+  resetAirborneFreezeStateLocked();
+}
+
 void RobotRuntime::mocapPoseCallback(
     const geometry_msgs::PoseStamped::ConstPtr &message,
     const xgc::v1::TimePoint *source_time) {
+  mocapPoseCallbackAt(message, source_time, std::chrono::steady_clock::now(),
+                      xgc2_ros1_robot_adapter::monotonicPositioningNowSeconds());
+}
+
+void RobotRuntime::mocapPoseCallbackAt(
+    const geometry_msgs::PoseStamped::ConstPtr &message,
+    const xgc::v1::TimePoint *source_time, SteadyTimePoint now,
+    double steady_now_s) {
   static const std::string state_mocap_pose_channel = "state.mocap.pose";
   static const std::string state_vision_pose_channel = "state.vision.pose";
   CallbackGuard callback(this);
   if (!callback)
     return;
   std::vector<xgc::robot::v1::RobotMessage> output;
-  const SteadyTimePoint now = std::chrono::steady_clock::now();
-  const double steady_now_s =
-      xgc2_ros1_robot_adapter::monotonicPositioningNowSeconds();
   geometry_msgs::PoseStamped projected;
   geometry_msgs::PoseStamped vision_payload;
   bool publish_canonical = false;
   bool publish_vision = false;
+  bool log_enter_suppressed = false;
+  std::size_t log_repeat_count = 0u;
+  double log_repeat_duration_s = 0.0;
+  bool log_smooth_recovery = false;
+  bool log_latch_jump = false;
+  double log_pos_jump_m = 0.0;
+  double log_att_jump_rad = 0.0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     recordSourceLocked(state_mocap_pose_channel, now);
@@ -1851,37 +1940,45 @@ void RobotRuntime::mocapPoseCallback(
       latest_mocap_pose_invalid_ = true;
       ++invalid_mocap_pose_count_;
       last_mocap_pose_rx_steady_s_ = steady_now_s;
-      has_vision_pose_ = false;
-      has_vision_source_time_ = false;
       position_error_.clear();
       ++sources_[state_mocap_pose_channel].dropped_samples;
-      if (publish_vision_) {
-        const double nan = std::numeric_limits<double>::quiet_NaN();
-        vision_payload.header.stamp = message->header.stamp;
-        if (message->header.frame_id.size() <=
-            xgc2_ros1_robot_adapter::kMaximumTelemetryItemBytes) {
-          vision_payload.header.frame_id = message->header.frame_id;
-        } else {
-          vision_payload.header.frame_id = message->header.frame_id.substr(
-              0u, xgc2_ros1_robot_adapter::kMaximumTelemetryItemBytes);
+      if (airborne_freeze_state_ == AirborneFreezeState::kPassThrough) {
+        resetAirborneRepeatAccumulatorLocked();
+        has_vision_pose_ = false;
+        has_vision_source_time_ = false;
+        if (publish_vision_) {
+          const double nan = std::numeric_limits<double>::quiet_NaN();
+          vision_payload.header.stamp = message->header.stamp;
+          if (message->header.frame_id.size() <=
+              xgc2_ros1_robot_adapter::kMaximumTelemetryItemBytes) {
+            vision_payload.header.frame_id = message->header.frame_id;
+          } else {
+            vision_payload.header.frame_id = message->header.frame_id.substr(
+                0u, xgc2_ros1_robot_adapter::kMaximumTelemetryItemBytes);
+          }
+          vision_payload.pose.position.x = nan;
+          vision_payload.pose.position.y = nan;
+          vision_payload.pose.position.z = nan;
+          vision_payload.pose.orientation.x = nan;
+          vision_payload.pose.orientation.y = nan;
+          vision_payload.pose.orientation.z = nan;
+          vision_payload.pose.orientation.w = nan;
+          publish_vision = true;
+          vision_output_state_ =
+              xgc2_ros1_robot_adapter::VisionOutputState::kPublishingInvalid;
+          if (channelRequired(state_vision_pose_channel)) {
+            recordSourceLocked(state_vision_pose_channel, now);
+          }
+          if (channelEnabled(state_vision_pose_channel) &&
+              status_demand_.count(state_vision_pose_channel)) {
+            ++sources_[state_vision_pose_channel].dropped_samples;
+          }
         }
-        vision_payload.pose.position.x = nan;
-        vision_payload.pose.position.y = nan;
-        vision_payload.pose.position.z = nan;
-        vision_payload.pose.orientation.x = nan;
-        vision_payload.pose.orientation.y = nan;
-        vision_payload.pose.orientation.z = nan;
-        vision_payload.pose.orientation.w = nan;
-        publish_vision = true;
+      } else if (publish_vision_) {
+        // Keep active freeze suppression or recovery-jump latch intact and
+        // maintain silent EKF blackout without refreshing state.vision.pose.
         vision_output_state_ =
-            xgc2_ros1_robot_adapter::VisionOutputState::kPublishingInvalid;
-        if (channelRequired(state_vision_pose_channel)) {
-          recordSourceLocked(state_vision_pose_channel, now);
-        }
-        if (channelEnabled(state_vision_pose_channel) &&
-            status_demand_.count(state_vision_pose_channel)) {
-          ++sources_[state_vision_pose_channel].dropped_samples;
-        }
+            xgc2_ros1_robot_adapter::VisionOutputState::kUnobserved;
       }
     } else {
       const auto prior_positioning = positioning_health_.evaluate(steady_now_s);
@@ -1911,7 +2008,68 @@ void RobotRuntime::mocapPoseCallback(
       positioning_health_.recordPose(
           steady_now_s, projected.pose.position.x,
           projected.pose.position.y, projected.pose.position.z);
-      publish_canonical = true;
+
+      const bool freeze_eligible =
+          airborne_freeze_suppress_enabled_ && has_mavros_state_ &&
+          mavros_state_.connected && mavros_state_.armed && has_armed_since_ &&
+          std::chrono::duration<double>(now - armed_since_).count() >=
+              kAirborneFreezeArmGraceSeconds;
+      if (airborne_freeze_state_ == AirborneFreezeState::kPassThrough) {
+        if (!freeze_eligible) {
+          resetAirborneRepeatAccumulatorLocked();
+        } else if (airborne_repeat_count_ == 0u ||
+                   !posesRepeated7Dof(airborne_repeat_ref_, projected)) {
+          airborne_repeat_ref_ = projected;
+          airborne_repeat_first_steady_ = now;
+          airborne_repeat_count_ = 1u;
+        } else {
+          ++airborne_repeat_count_;
+          const double repeat_duration_s =
+              std::chrono::duration<double>(now - airborne_repeat_first_steady_)
+                  .count();
+          if (airborne_repeat_count_ >= kAirborneFreezeMinFrames &&
+              repeat_duration_s >= kAirborneFreezeMinDurationSeconds) {
+            airborne_freeze_state_ = AirborneFreezeState::kSuppressedFrozen;
+            suppressed_anchor_pose_ = airborne_repeat_ref_;
+            log_enter_suppressed = true;
+            log_repeat_count = airborne_repeat_count_;
+            log_repeat_duration_s = repeat_duration_s;
+          }
+        }
+      } else if (airborne_freeze_state_ ==
+                 AirborneFreezeState::kSuppressedFrozen) {
+        if (!posesRepeated7Dof(suppressed_anchor_pose_, projected)) {
+          const double pos_jump_m = positionDistanceMeters(
+              suppressed_anchor_pose_.pose.position, projected.pose.position);
+          const double att_jump_rad = quaternionAngularDistanceRad(
+              suppressed_anchor_pose_.pose.orientation,
+              projected.pose.orientation);
+          if (std::isfinite(pos_jump_m) && std::isfinite(att_jump_rad) &&
+              pos_jump_m <= kAirborneFreezeRecoveryMaxPosJumpM &&
+              att_jump_rad <= kAirborneFreezeRecoveryMaxAttJumpRad) {
+            resetAirborneFreezeStateLocked();
+            if (freeze_eligible) {
+              airborne_repeat_ref_ = projected;
+              airborne_repeat_first_steady_ = now;
+              airborne_repeat_count_ = 1u;
+            }
+            log_smooth_recovery = true;
+            log_pos_jump_m = pos_jump_m;
+            log_att_jump_rad = att_jump_rad;
+          } else {
+            airborne_freeze_state_ = AirborneFreezeState::kLatchedUntilDisarm;
+            airborne_latch_pos_jump_m_ = pos_jump_m;
+            airborne_latch_att_jump_rad_ = att_jump_rad;
+            resetAirborneRepeatAccumulatorLocked();
+            log_latch_jump = true;
+            log_pos_jump_m = pos_jump_m;
+            log_att_jump_rad = att_jump_rad;
+          }
+        }
+      }
+      const bool suppress_outputs =
+          airborne_freeze_state_ != AirborneFreezeState::kPassThrough;
+      publish_canonical = !suppress_outputs;
 
       if (latest_mocap_pose_ && channelEnabled(state_mocap_pose_channel) &&
           shouldEmitLocked(state_mocap_pose_channel, now)) {
@@ -1929,34 +2087,39 @@ void RobotRuntime::mocapPoseCallback(
         ++sources_[state_mocap_pose_channel].dropped_samples;
       }
       if (publish_vision_) {
-        publish_vision = true;
-        vision_payload = projected;
-        vision_output_state_ =
-            xgc2_ros1_robot_adapter::VisionOutputState::kPublishingValid;
-        if (channelRequired(state_vision_pose_channel)) {
-          recordSourceLocked(state_vision_pose_channel, now);
-        }
-        if (channelEnabled(state_vision_pose_channel) && bounded_frame) {
-          latest_vision_pose_ = projected;
-          has_vision_pose_ = true;
-          has_vision_source_time_ = source_time != nullptr;
-          if (source_time != nullptr)
-            latest_vision_source_time_ = *source_time;
+        if (suppress_outputs) {
+          vision_output_state_ =
+              xgc2_ros1_robot_adapter::VisionOutputState::kUnobserved;
         } else {
-          has_vision_pose_ = false;
-          has_vision_source_time_ = false;
-        }
-        if (has_vision_pose_ && channelEnabled(state_vision_pose_channel) &&
-            shouldEmitLocked(state_vision_pose_channel, now)) {
-          xgc::semantic::common::v1::PoseEstimate payload;
-          payload.set_frame_id(projected.header.frame_id);
-          copyVector(projected.pose.position, payload.mutable_position());
-          copyQuaternion(projected.pose.orientation,
-                         payload.mutable_orientation());
-          output.push_back(makeEnvelopeLocked(
-              state_vision_pose_channel, projected.header.stamp, payload,
-              source_time));
-          recordOutputLocked(state_vision_pose_channel);
+          publish_vision = true;
+          vision_payload = projected;
+          vision_output_state_ =
+              xgc2_ros1_robot_adapter::VisionOutputState::kPublishingValid;
+          if (channelRequired(state_vision_pose_channel)) {
+            recordSourceLocked(state_vision_pose_channel, now);
+          }
+          if (channelEnabled(state_vision_pose_channel) && bounded_frame) {
+            latest_vision_pose_ = projected;
+            has_vision_pose_ = true;
+            has_vision_source_time_ = source_time != nullptr;
+            if (source_time != nullptr)
+              latest_vision_source_time_ = *source_time;
+          } else {
+            has_vision_pose_ = false;
+            has_vision_source_time_ = false;
+          }
+          if (has_vision_pose_ && channelEnabled(state_vision_pose_channel) &&
+              shouldEmitLocked(state_vision_pose_channel, now)) {
+            xgc::semantic::common::v1::PoseEstimate payload;
+            payload.set_frame_id(projected.header.frame_id);
+            copyVector(projected.pose.position, payload.mutable_position());
+            copyQuaternion(projected.pose.orientation,
+                           payload.mutable_orientation());
+            output.push_back(makeEnvelopeLocked(
+                state_vision_pose_channel, projected.header.stamp, payload,
+                source_time));
+            recordOutputLocked(state_vision_pose_channel);
+          }
         }
         const double health_stale_after =
             channelStaleAfterSeconds(profile_id_, "state.health");
@@ -1980,6 +2143,20 @@ void RobotRuntime::mocapPoseCallback(
         emitPositionErrorLocked(projected.header.stamp, now, &output);
       }
     }
+  }
+  if (log_enter_suppressed) {
+    ROS_WARN("[%s] Airborne mocap pose frozen (%zu identical frames over %.3fs); "
+             "suppressing canonical pose and vision_pose output",
+             robot_id_.c_str(), log_repeat_count, log_repeat_duration_s);
+  } else if (log_smooth_recovery) {
+    ROS_INFO("[%s] Airborne mocap pose resumed smoothly (pos_jump=%.3fm, "
+             "att_jump=%.3frad); resuming canonical pose and vision_pose output",
+             robot_id_.c_str(), log_pos_jump_m, log_att_jump_rad);
+  } else if (log_latch_jump) {
+    ROS_WARN("[%s] Airborne mocap pose recovery jump exceeded limit "
+             "(pos_jump=%.3fm, att_jump=%.3frad); latching canonical pose and "
+             "vision_pose output off until disarm",
+             robot_id_.c_str(), log_pos_jump_m, log_att_jump_rad);
   }
   // Canonical /uavN/pose MUST receive finite projected poses only; never write
   // Canonical Invalid NaN payloads onto the canonical topic consumed by DMPC.
@@ -2255,23 +2432,52 @@ void RobotRuntime::controllerStatusCallback(
 
 void RobotRuntime::mavrosStateCallback(
     const mavros_msgs::State::ConstPtr &message) {
+  mavrosStateCallbackAt(message, std::chrono::steady_clock::now());
+}
+
+void RobotRuntime::mavrosStateCallbackAt(
+    const mavros_msgs::State::ConstPtr &message, SteadyTimePoint now) {
   CallbackGuard callback(this);
-  if (!callback)
+  if (!callback || !message)
     return;
-  std::lock_guard<std::mutex> lock(mutex_);
-  mavros_state_.header.stamp = message->header.stamp;
-  mavros_state_.connected = message->connected;
-  mavros_state_.armed = message->armed;
-  mavros_state_.system_status = message->system_status;
-  flight_mode_valid_ = channelEnabled("state.flight") &&
-                       message->mode.size() <= xgc2_ros1_robot_adapter::kMaximumTelemetryItemBytes;
-  mavros_state_.mode = flight_mode_valid_ ? message->mode : std::string();
-  has_mavros_state_ = true;
-  mavros_state_last_seen_ = std::chrono::steady_clock::now();
-  if (channelRequired("state.health"))
-    recordStateSourceLocked("state.health", true);
-  if (channelRequired("state.flight"))
-    recordStateSourceLocked("state.flight", true);
+  bool log_cleared_on_disarm = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    mavros_state_.header.stamp = message->header.stamp;
+    mavros_state_.connected = message->connected;
+    mavros_state_.armed = message->armed;
+    mavros_state_.system_status = message->system_status;
+    flight_mode_valid_ =
+        channelEnabled("state.flight") &&
+        message->mode.size() <=
+            xgc2_ros1_robot_adapter::kMaximumTelemetryItemBytes;
+    mavros_state_.mode = flight_mode_valid_ ? message->mode : std::string();
+    has_mavros_state_ = true;
+    mavros_state_last_seen_ = now;
+    if (message->connected && message->armed) {
+      if (!has_armed_since_) {
+        has_armed_since_ = true;
+        armed_since_ = now;
+      }
+    } else if (message->connected && !message->armed) {
+      log_cleared_on_disarm =
+          airborne_freeze_state_ != AirborneFreezeState::kPassThrough;
+      resetArmedAndFreezeStateLocked();
+    } else {
+      // Disconnected mid-air: keep armed_since_ and any active suppression or
+      // latch intact while clearing pre-trigger repeat accumulation.
+      resetAirborneRepeatAccumulatorLocked();
+    }
+    if (channelRequired("state.health"))
+      recordStateSourceLocked("state.health", true);
+    if (channelRequired("state.flight"))
+      recordStateSourceLocked("state.flight", true);
+  }
+  if (log_cleared_on_disarm) {
+    ROS_INFO("[%s] Vehicle confirmed connected and disarmed; clearing airborne "
+             "mocap freeze suppression state",
+             robot_id_.c_str());
+  }
 }
 
 void RobotRuntime::mavrosExtendedStateCallback(
@@ -2638,7 +2844,8 @@ void RobotRuntime::emitSnapshotLocked(
         channel, projected.header.stamp, payload,
         has_mocap_pose_source_time_ ? &latest_mocap_pose_source_time_
                                     : nullptr));
-  } else if (channel == "state.vision.pose" && has_vision_pose_) {
+  } else if (channel == "state.vision.pose" && has_vision_pose_ &&
+             airborne_freeze_state_ == AirborneFreezeState::kPassThrough) {
     if (!shouldEmitLocked(channel, now)) return;
     xgc::semantic::common::v1::PoseEstimate payload;
     payload.set_frame_id(latest_vision_pose_.header.frame_id);
@@ -2905,6 +3112,22 @@ xgc::semantic::common::v1::VehicleHealth RobotRuntime::healthLocked(
     addFault(&payload, "vision.output.invalid",
              "Publishing Canonical Invalid NaN pose on MAVROS vision_pose", 2);
   }
+  if (airborne_freeze_state_ == AirborneFreezeState::kSuppressedFrozen) {
+    addFault(&payload, "mocap.vision.injection_suppressed",
+             "Airborne mocap pose freeze active; suppressing canonical pose "
+             "and MAVROS vision_pose output",
+             2);
+  } else if (airborne_freeze_state_ ==
+             AirborneFreezeState::kLatchedUntilDisarm) {
+    std::ostringstream detail;
+    detail << std::fixed << std::setprecision(3)
+           << "Airborne mocap recovery jump exceeded limit (pos_jump_m="
+           << airborne_latch_pos_jump_m_
+           << ", att_jump_rad=" << airborne_latch_att_jump_rad_
+           << "); canonical pose and MAVROS vision_pose latched off until "
+              "disarm";
+    addFault(&payload, "mocap.vision.injection_suppressed", detail.str(), 2);
+  }
   if (payload.positioning().state() !=
           xgc::semantic::common::v1::PositioningHealth::
               POSITIONING_STATE_TIMED_OUT &&
@@ -2978,13 +3201,24 @@ xgc::semantic::common::v1::VehicleHealth RobotRuntime::healthLocked(
       pos_state == xgc::semantic::common::v1::PositioningHealth::
                        POSITIONING_STATE_TIMED_OUT) {
     payload.set_summary("VRPN positioning is unavailable");
+  } else if (online && airborne_freeze_state_ ==
+                           AirborneFreezeState::kLatchedUntilDisarm) {
+    payload.set_summary(
+        "Mocap vision injection latched off after recovery jump until disarm");
+  } else if (online && airborne_freeze_state_ ==
+                           AirborneFreezeState::kSuppressedFrozen) {
+    payload.set_summary(
+        "VRPN positioning is frozen; suppressing airborne vision injection");
   } else if (online &&
              truth.mocap_input.state ==
                  xgc2_ros1_robot_adapter::MocapInputState::kInvalid) {
-    payload.set_summary(publish_vision_
-                            ? "VRPN mocap input is invalid; publishing "
-                              "Canonical Invalid vision pose"
-                            : "VRPN mocap input is invalid");
+    payload.set_summary(
+        publish_vision_ &&
+                truth.vision_output ==
+                    xgc2_ros1_robot_adapter::VisionOutputState::kPublishingInvalid
+            ? "VRPN mocap input is invalid; publishing "
+              "Canonical Invalid vision pose"
+            : "VRPN mocap input is invalid");
   } else if (online &&
              pos_state == xgc::semantic::common::v1::PositioningHealth::
                               POSITIONING_STATE_FROZEN) {
